@@ -4890,8 +4890,8 @@ function itemSalesTextLines(itemSales) {
   if (!itemSales || !itemSales.length) return [];
   const lines = ['🍽 <b>Sotilgan mahsulotlar:</b>'];
   for (const c of itemSales) {
-    lines.push(`<b>${escapeHtmlServer(c.category)} — jami ${fmtNum(c.qty)} ta</b>`);
-    for (const it of c.items) lines.push(`  • ${escapeHtmlServer(it.name)} — ${fmtNum(it.qty)} ta`);
+    lines.push(`<b>${escapeHtmlServer(c.category)} — jami ${fmtNum(c.qty)} ta, ${fmtNum(c.revenue)} so'm</b>`);
+    for (const it of c.items) lines.push(`  • ${escapeHtmlServer(it.name)} — ${fmtNum(it.qty)} ta, ${fmtNum(it.revenue)} so'm`);
   }
   return lines;
 }
