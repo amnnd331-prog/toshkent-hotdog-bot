@@ -4852,6 +4852,50 @@ async function sendAiWeeklyDirectorDigest(owner, force) {
 // uchun hali Z-hisobot qo'lda yopilmagan bo'lsa — buni ham avtomatik
 // owner.zReports tarixiga yozib qo'yadi, shunda egasi "Kunni yopish"
 // tugmasini bosishni unutib qo'yса ham tarix uzilib qolmaydi.
+// Hisobotlar uchun: nima nimadan nechta sotilgani, bo'limlar bo'yicha.
+// [{ category, qty, revenue, items: [{ name, qty, revenue }] }] — ko'pidan kamiga.
+// Bekor qilingan va to'lovi tasdiqlanmagan buyurtmalar hisobga olinmaydi.
+// Eski buyurtmalarda bo'lim yozilmagan bo'lsa — menyudan olinadi.
+function computeItemSales(owner, orders) {
+  const catById = new Map();
+  for (const pool of [owner, ...(owner.branches || [])]) {
+    for (const m of (pool.menu || [])) if (m.category && !catById.has(m.id)) catById.set(m.id, m.category);
+  }
+  for (const c of (owner.combos || [])) if (c.category && !catById.has(c.id)) catById.set(c.id, c.category);
+  const cats = new Map();
+  for (const o of orders) {
+    if (o.status === 'bekor_qilindi') continue;
+    if (o.paymentProofStatus === 'kutilmoqda' || o.paymentProofStatus === 'rad_etildi') continue;
+    for (const it of (o.items || [])) {
+      const qty = Number(it.qty) || 0;
+      if (qty <= 0) continue;
+      const catName = it.category || catById.get(it.id) || (it.isCombo ? 'Kombo' : 'Boshqa');
+      let cat = cats.get(catName);
+      if (!cat) { cat = { category: catName, qty: 0, revenue: 0, items: new Map() }; cats.set(catName, cat); }
+      const name = String(it.name || '—');
+      const row = cat.items.get(name) || { name, qty: 0, revenue: 0 };
+      row.qty += qty;
+      row.revenue += (Number(it.price) || 0) * qty;
+      cat.items.set(name, row);
+      cat.qty += qty;
+      cat.revenue += (Number(it.price) || 0) * qty;
+    }
+  }
+  return Array.from(cats.values())
+    .map(c => Object.assign(c, { items: Array.from(c.items.values()).sort((a, b) => b.qty - a.qty) }))
+    .sort((a, b) => b.qty - a.qty);
+}
+
+function itemSalesTextLines(itemSales) {
+  if (!itemSales || !itemSales.length) return [];
+  const lines = ['🍽 <b>Sotilgan mahsulotlar:</b>'];
+  for (const c of itemSales) {
+    lines.push(`<b>${escapeHtmlServer(c.category)} — jami ${fmtNum(c.qty)} ta</b>`);
+    for (const it of c.items) lines.push(`  • ${escapeHtmlServer(it.name)} — ${fmtNum(it.qty)} ta`);
+  }
+  return lines;
+}
+
 function buildDailyReportData(owner, dateKey, range) {
   const dayStart = range ? range.from : aiDirDayStartFromKey(dateKey);
   const dayEnd = range ? range.to : new Date(dayStart.getTime() + 86400000);
@@ -4893,7 +4937,8 @@ function buildDailyReportData(owner, dateKey, range) {
   return {
     date: dateKey,
     income, kassaIncome, dostavkaIncome, orderCount: orders.length, cancelledCount,
-    paymentBreakdown, expense, expenseByCategory, net: income - expense
+    paymentBreakdown, expense, expenseByCategory, net: income - expense,
+    itemSales: computeItemSales(owner, orders)
   };
 }
 
@@ -4913,6 +4958,8 @@ function buildDailyReportText(owner, dateKey, range) {
     if (key === 'dostavka_orqali') continue;
     if (mergedPaymentBreakdown[key]) lines.push(`  • ${PAYMENT_TYPES[key]}: ${fmtNum(mergedPaymentBreakdown[key])} so'm`);
   }
+  const salesLines = itemSalesTextLines(r.itemSales);
+  if (salesLines.length) { lines.push(''); lines.push(...salesLines); }
   lines.push('');
   lines.push(`🧾 Xarajat: <b>${fmtNum(r.expense)} so'm</b>`);
   for (const key of Object.keys(EXPENSE_CATEGORIES)) {
@@ -9196,6 +9243,7 @@ function buildZReport(owner, dateKey, branchId, range) {
     date: dateKey,
     income, kassaIncome, dostavkaIncome, orderCount: orders.length,
     paymentBreakdown, expense, expenseByCategory, net: income - expense, kassaBreakdown,
+    itemSales: computeItemSales(owner, orders),
     periodFrom: dayStart.toISOString(), periodTo: dayEnd.toISOString()
   };
 }

@@ -8299,6 +8299,21 @@ const tg = window.Telegram && window.Telegram.WebApp;
         ${cfKassaBreakdownHtml(z.kassaBreakdown)}
         <div class="profile-row"><b>Dostavka:</b> ${cfFormatSum(z.dostavkaIncome)}</div>
         <div class="bosh" style="margin-top:8px;">Buyurtmalar soni: ${z.orderCount}</div>
+        ${zItemSalesHtml(z.itemSales)}
+      </div>
+    `;
+  }
+
+  // Nima nimadan nechta sotilgani (bo'limlar bo'yicha)
+  function zItemSalesHtml(itemSales) {
+    if (!Array.isArray(itemSales) || !itemSales.length) return '';
+    return `
+      <div style="margin-top:10px;">
+        <div class="profile-row"><b>Sotilgan mahsulotlar:</b></div>
+        ${itemSales.map(c => `
+          <div class="profile-row" style="margin-top:6px;"><b>${escapeHtml(c.category)} — jami ${fmtNum(c.qty)} ta</b></div>
+          ${c.items.map(it => `<div class="profile-row" style="padding-left:12px; display:flex; justify-content:space-between; gap:8px;"><span>${escapeHtml(it.name)}</span><span><b>${fmtNum(it.qty)}</b> ta</span></div>`).join('')}
+        `).join('')}
       </div>
     `;
   }
