@@ -4811,6 +4811,37 @@ const tg = window.Telegram && window.Telegram.WebApp;
     `;
   }
 
+  // Zakazni otkaz qilish: sabab so'raladi, oshxona guruhiga xabar boradi.
+  function openRejectOrderModal(restaurantName, onBack) {
+    const label = cashierState.editingOrderNumber ? ' #' + cashierState.editingOrderNumber : '';
+    const overlay = openOverlay(`
+      <div class="modal" style="max-width:380px;">
+        <h3>Zakaz${escapeHtml(label)} otkaz qilinsinmi?</h3>
+        <div class="bosh">Oshxona guruhiga xabar boradi. Hali tayyor bo'lmagan zakaz mahsulotlari skladga qaytariladi.</div>
+        <textarea id="rejectReasonInput" placeholder="Sabab (majburiy), masalan: mijoz fikridan qaytdi" style="margin-top:10px;"></textarea>
+        <div class="xabar" id="rejectMsg"></div>
+        <div class="btn-row">
+          <button class="btn ikkinchi" id="rejectCancelBtn">Yo'q</button>
+          <button class="btn xavfli" id="rejectConfirmBtn">Otkaz qilish</button>
+        </div>
+      </div>
+    `);
+    document.getElementById('rejectCancelBtn').onclick = () => overlay.remove();
+    document.getElementById('rejectConfirmBtn').onclick = async () => {
+      const reason = document.getElementById('rejectReasonInput').value.trim();
+      const msgEl = document.getElementById('rejectMsg');
+      if (!reason) { setMsg(msgEl, 'Otkaz sababini yozing.', 'err'); return; }
+      const btn = document.getElementById('rejectConfirmBtn');
+      btn.disabled = true;
+      setMsg(msgEl, 'Yuborilmoqda...');
+      const res = await apiPost('/api/cancel-order', { orderId: cashierState.editingOrderId, reason });
+      if (!res.ok) { btn.disabled = false; setMsg(msgEl, res.reason || 'Xatolik yuz berdi.', 'err'); return; }
+      overlay.remove();
+      lastOrdersSnapshot = null;
+      cancelEditOrder(restaurantName, onBack);
+    };
+  }
+
   function cancelEditOrder(restaurantName, onBack) {
     const returnFn = cashierState.editingReturn;
     cashierState.editingOrderId = null;
@@ -4840,7 +4871,8 @@ const tg = window.Telegram && window.Telegram.WebApp;
       <div class="panel">
         <div class="salom" style="font-size:20px;">${escapeHtml(restaurantName || 'Kassir')}</div>
         ${isEditing ? `<div class="xabar ok" style="margin-bottom:12px;">✏️ Buyurtma${cashierState.editingOrderNumber ? ' #' + escapeHtml(String(cashierState.editingOrderNumber)) : ''} tahrirlanmoqda — mahsulot qo'shing yoki olib tashlang.</div>` : ''}
-        ${isEditing ? `<button class="btn ikkinchi" id="cashierCancelEditBtn" style="margin-bottom:12px;">✕ Tahrirlashni bekor qilish</button>` : (onBack ? `<button class="btn ikkinchi" id="cashierBackBtn" style="margin-bottom:12px;">← Orqaga</button>` : '')}
+        ${isEditing ? `<button class="btn ikkinchi" id="cashierCancelEditBtn" style="margin-bottom:8px;">✕ Tahrirlashni bekor qilish</button>
+        <button class="btn xavfli" id="cashierRejectOrderBtn" style="margin-bottom:12px;">❌ Zakazni otkaz qilish</button>` : (onBack ? `<button class="btn ikkinchi" id="cashierBackBtn" style="margin-bottom:12px;">← Orqaga</button>` : '')}
         ${isEditing ? '' : cashierTabRowHtml()}
         ${isEditing ? '' : shiftWidgetHtml()}
         <div id="cashierBranchBar"></div>
@@ -4857,6 +4889,7 @@ const tg = window.Telegram && window.Telegram.WebApp;
 
     if (isEditing) {
       document.getElementById('cashierCancelEditBtn').addEventListener('click', () => cancelEditOrder(restaurantName, onBack));
+      document.getElementById('cashierRejectOrderBtn').addEventListener('click', () => openRejectOrderModal(restaurantName, onBack));
     } else if (onBack) {
       document.getElementById('cashierBackBtn').addEventListener('click', () => onBack());
     }
@@ -8298,6 +8331,8 @@ const tg = window.Telegram && window.Telegram.WebApp;
         <div class="profile-row" style="margin-top:8px;"><b>Kassa:</b> ${cfFormatSum(z.kassaIncome)}</div>
         ${cfKassaBreakdownHtml(z.kassaBreakdown)}
         <div class="profile-row"><b>Dostavka:</b> ${cfFormatSum(z.dostavkaIncome)}</div>
+        ${z.deliveryIncome ? `<div class="profile-row" style="margin-top:8px;"><b>🚚 Shundan dostavka:</b> ${cfFormatSum(z.deliveryIncome)} (${z.deliveryCount || 0} ta)</div>
+        <div class="profile-row"><b>🏪 Zal / olib ketish:</b> ${cfFormatSum((z.income || 0) - z.deliveryIncome)}</div>` : ''}
         <div class="bosh" style="margin-top:8px;">Buyurtmalar soni: ${z.orderCount}</div>
         ${zItemSalesHtml(z.itemSales)}
       </div>

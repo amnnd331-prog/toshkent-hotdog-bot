@@ -2082,7 +2082,7 @@ function kitchenGroupFinalText(order) {
     return `✅ Tayyor${durationText}\n\n${base}`;
   }
   if (order.status === 'bekor_qilindi') {
-    return `❌ Bekor qilindi\n\n${base}`;
+    return `❌ Bekor qilindi${order.cancelReason ? ` — ${escapeHtmlServer(order.cancelReason)}` : ''}\n\n${base}`;
   }
   return kitchenGroupFullText(order);
 }
@@ -4929,6 +4929,8 @@ function buildDailyReportData(owner, dateKey, range) {
     expenseByCategory[cat] = (expenseByCategory[cat] || 0) + (e.amount || 0);
   }
   const expense = expenses.reduce((s, e) => s + (e.amount || 0), 0);
+  const deliveryOrders = orders.filter(o => o.orderType === 'dostavka' && orderIncomeAmount(o) > 0);
+  const deliveryIncome = deliveryOrders.reduce((s, o) => s + orderIncomeAmount(o), 0);
   const cancelledCount = (owner.orders || []).filter(o => {
     const t = new Date(o.cancelledAt || o.createdAt);
     return o.status === 'bekor_qilindi' && t >= dayStart && t < dayEnd;
@@ -4938,6 +4940,7 @@ function buildDailyReportData(owner, dateKey, range) {
     date: dateKey,
     income, kassaIncome, dostavkaIncome, orderCount: orders.length, cancelledCount,
     paymentBreakdown, expense, expenseByCategory, net: income - expense,
+    deliveryIncome, deliveryCount: deliveryOrders.length, nonDeliveryIncome: income - deliveryIncome,
     itemSales: computeItemSales(owner, orders)
   };
 }
@@ -4947,7 +4950,11 @@ function buildDailyReportText(owner, dateKey, range) {
   const lines = [range && range.label
     ? `📊 <b>Smena hisoboti</b> — ${r.date} (${range.label})`
     : `📊 <b>Kunlik hisobot</b> — ${r.date}`, ''];
-  lines.push(`💰 Tushum: <b>${fmtNum(r.income)} so'm</b>`);
+  lines.push(`💰 Umumiy tushum: <b>${fmtNum(r.income)} so'm</b>`);
+  if (r.deliveryIncome) {
+    lines.push(`   🚚 shundan dostavka: <b>${fmtNum(r.deliveryIncome)} so'm</b> (${r.deliveryCount} ta)`);
+    lines.push(`   🏪 zal / olib ketish: ${fmtNum(r.nonDeliveryIncome)} so'm`);
+  }
   lines.push(`📦 Buyurtmalar: ${r.orderCount} ta` + (r.cancelledCount ? ` (${r.cancelledCount} ta bekor qilingan)` : ''));
   lines.push('');
   lines.push('💳 To\'lov turlari bo\'yicha:');
@@ -7720,6 +7727,107 @@ authed('/api/edit-order', async (payload, res, { userId }) => {
   return sendOk(res, { order });
 });
 
+// Zakazni OTKAZ qilish (kassir/ega, tahrirlash oynasidan). Sabab majburiy.
+// Hali "Tayyor" bo'lmagan zakazda sarflangan mahsulotlar skladga qaytariladi.
+// Guruhdagi xabar "❌ Bekor qilindi" ga o'zgaradi va guruhga alohida xabar
+// keladi (Telegram tahrirda bildirishnoma bermaydi).
+function returnOrderStock(owner, order, userId) {
+  const branchId = order.branchId || null;
+  const menuPool = resolveMenuPool(owner, branchId) || owner;
+  const stockPool = resolveStockPool(owner, branchId) || owner;
+  const add = (pool, map, id, qty) => { if (id && qty > 0) map.set(id, Math.round(((map.get(id) || 0) + qty) * 1000) / 1000); };
+  const central = new Map(), local = new Map();
+  for (const it of (order.items || [])) {
+    if (it.isCombo) {
+      const combo = findCombo(owner, it.id);
+      if (combo) for (const need of comboStockNeeds(owner, combo, it.qty)) add(owner, central, need.stockId, need.qty);
+      continue;
+    }
+    const menuItem = (menuPool.menu || []).find(m => m.id === it.id);
+    if (!menuItem) continue;
+    if (menuItem.directStockId) { add(stockPool, local, menuItem.directStockId, it.qty); continue; }
+    for (const ing of (Array.isArray(menuItem.recipe) ? menuItem.recipe : [])) add(stockPool, local, ing.stockId, ing.qty * it.qty);
+  }
+  let count = 0;
+  for (const [pool, map] of [[owner, central], [stockPool, local]]) {
+    for (const [stockId, qty] of map) {
+      const stockItem = findStockItem(pool, stockId);
+      if (!stockItem) continue;
+      stockItem.qty = Math.round((stockItem.qty + qty) * 1000) / 1000;
+      addStockMovement(pool, {
+        stockId: stockItem.id, stockName: stockItem.name, type: 'kirim', qty, unit: stockItem.unit,
+        note: `Otkaz qilingan buyurtma #${order.orderNumber || order.id} — skladga qaytarildi`, userId
+      });
+      count++;
+    }
+  }
+  return count;
+}
+
+function sendGroupReply(chatId, threadId, replyToId, text) {
+  const params = { chat_id: chatId, text, parse_mode: 'HTML' };
+  if (threadId) params.message_thread_id = threadId;
+  if (replyToId) params.reply_parameters = JSON.stringify({ message_id: Number(replyToId), allow_sending_without_reply: true });
+  return telegramApi('sendMessage', params).then(r => {
+    if (!r || !r.ok) console.error(`[otkaz xabari] chat=${chatId}: ${(r && r.description) || 'xatolik'}`);
+    return r;
+  }).catch(err => { console.error(`[otkaz xabari] chat=${chatId}: ${(err && err.message) || err}`); return null; });
+}
+
+authed('/api/cancel-order', async (payload, res, { user, userId }) => {
+  const { orderId, reason } = payload;
+  const owners = loadOwners();
+  const ctx = resolveOwnerContext(owners, userId);
+  if (!ctx) return denyAccess(res, owners, userId, 'Ruxsatingiz yo\'q');
+  if (!ctxHasAnyRole(ctx, ['kassir', 'egasi'])) return sendFail(res, 'Faqat kassir yoki ega zakazni otkaz qila oladi');
+  if (!ownerCanUseFeature(ctx.owner, 'orders-manage')) return sendFeatureBlocked(res, 'orders-manage');
+
+  const order = (ctx.owner.orders || []).find(o => o.id === orderId);
+  if (!order) return sendFail(res, 'Buyurtma topilmadi.');
+  if (order.status === 'bekor_qilindi') return sendOk(res, { order });
+  if (order.deliveredBy) return sendFail(res, 'Bu buyurtma allaqachon yetkazilgan — otkaz qilib bo\'lmaydi.');
+  const reasonText = String(reason || '').trim().slice(0, 200);
+  if (!reasonText) return sendFail(res, 'Otkaz sababini yozing.');
+
+  const wasReady = order.status === 'tayyor';
+  order.status = 'bekor_qilindi';
+  order.cancelReason = reasonText;
+  order.cancelledBy = userId;
+  order.cancelledAt = new Date().toISOString();
+  const returned = wasReady ? 0 : returnOrderStock(ctx.owner, order, userId);
+  if (returned) order.stockReturnedOnCancel = true;
+
+  logStaffAction(ctx.owner, { userId, role: ctx.role, action: 'buyurtma_bekor', orderId: order.id, note: reasonText });
+  saveOwners(owners);
+
+  const label = `#${order.orderNumber || order.id}`;
+  const who = escapeHtmlServer(displayName(user));
+  const itemsText = (order.items || []).map(it => `• ${escapeHtmlServer(it.name)} x${it.qty}`).join('\n');
+  const notice = `❌ <b>Buyurtma ${label} OTKAZ qilindi</b>\n${itemsText}\n\nJami: ${fmtNum(order.total)} so'm\nSabab: ${escapeHtmlServer(reasonText)}\nKim: ${who}`;
+
+  // Guruhlar: eski xabar tahrirlanadi + alohida bildirishnoma
+  syncGroupMessagesForOrder(ctx.owner, order);
+  const groups = resolveOrderGroupIds(ctx.owner, order);
+  if (groups.kitchenGroupId && order.kitchenGroupMsgId && ownerCanUseFeature(ctx.owner, 'kitchen-group')) {
+    sendGroupReply(groups.kitchenGroupId, groups.kitchenGroupThreadId, order.kitchenGroupMsgId, notice);
+  }
+  if (groups.deliveryGroupId && ownerCanUseFeature(ctx.owner, 'delivery-group') && (order.deliveryReadyGroupMsgId || order.deliveryGroupMsgId)) {
+    if (order.deliveryReadyGroupMsgId) {
+      editMessageText(groups.deliveryGroupId, order.deliveryReadyGroupMsgId, `❌ <b>Bekor qilindi</b>\nSabab: ${escapeHtmlServer(reasonText)}\n\n${deliveryReadyGroupText(order)}`, null);
+    }
+    sendGroupReply(groups.deliveryGroupId, groups.deliveryGroupThreadId, order.deliveryReadyGroupMsgId || order.deliveryGroupMsgId, notice);
+  }
+
+  const targets = [ctx.owner.id, ...((ctx.owner.staff || []).filter(s => staffHasRole(s, 'oshpaz') || staffHasRole(s, 'kassir')).map(s => s.id))]
+    .filter(id => String(id) !== String(userId));
+  notifyStaffList(ctx.owner, targets, notice, `Buyurtma ${order.id} otkaz qilindi`, 'newOrder');
+  if (order.customerId) {
+    sendMessage(order.customerId, `❌ Buyurtmangiz ${label} bekor qilindi.\nSabab: ${escapeHtmlServer(reasonText)}\nSavol bo'lsa, oshxonaga murojaat qiling.`);
+  }
+
+  return sendOk(res, { order, stockReturned: returned > 0 });
+});
+
 authed('/api/orders-list', (payload, res, { userId }) => {
   const owners = pruneExpiredOwners();
   const ctx = resolveOwnerContext(owners, userId);
@@ -9243,6 +9351,8 @@ function buildZReport(owner, dateKey, branchId, range) {
     date: dateKey,
     income, kassaIncome, dostavkaIncome, orderCount: orders.length,
     paymentBreakdown, expense, expenseByCategory, net: income - expense, kassaBreakdown,
+    deliveryIncome: orders.filter(o => o.orderType === 'dostavka').reduce((s, o) => s + orderIncomeAmount(o), 0),
+    deliveryCount: orders.filter(o => o.orderType === 'dostavka' && orderIncomeAmount(o) > 0).length,
     itemSales: computeItemSales(owner, orders),
     periodFrom: dayStart.toISOString(), periodTo: dayEnd.toISOString()
   };
