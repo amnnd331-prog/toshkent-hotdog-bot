@@ -6871,7 +6871,8 @@ const tg = window.Telegram && window.Telegram.WebApp;
         <div class="kartochka">
           <h2>Mahsulot kiritish (kirim)</h2>
           <input type="text" id="stockNameInput" placeholder="Mahsulot nomi">
-          <input type="text" id="stockQtyInput" placeholder="Miqdor" inputmode="decimal">
+          <input type="text" id="stockQtyInput" placeholder="Miqdor (ixtiyoriy)" inputmode="decimal">
+          <div class="staff-hint" style="margin-bottom:8px;">Bo'sh qoldirilsa, yangi mahsulot qoldig'i 0 bo'ladi. Retseptida shu mahsulot bor taom miqdor kiritilguncha "Tugagan" bo'lib turadi.</div>
           <select id="stockUnitInput">
             ${Object.entries(STOCK_UNIT_LABELS).map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}
           </select>
@@ -6927,8 +6928,12 @@ const tg = window.Telegram && window.Telegram.WebApp;
       const unit = document.getElementById('stockUnitInput').value;
       const price = document.getElementById('stockPriceInput').value.trim();
       const minQty = document.getElementById('stockMinInput').value.trim();
-      if (!name || !qty || !Number.isFinite(Number(qty)) || Number(qty) <= 0) {
-        setMsg(msgEl, 'Nomi va to\'g\'ri miqdorni kiriting.', 'err');
+      if (!name) {
+        setMsg(msgEl, 'Mahsulot nomini kiriting.', 'err');
+        return;
+      }
+      if (qty && (!Number.isFinite(Number(qty)) || Number(qty) < 0)) {
+        setMsg(msgEl, 'Miqdorni to\'g\'ri kiriting yoki bo\'sh qoldiring.', 'err');
         return;
       }
 
@@ -6939,7 +6944,9 @@ const tg = window.Telegram && window.Telegram.WebApp;
       setMsg(msgEl, 'Qo\'shilmoqda...');
       const res = await apiPost('/api/stock-add', { name, qty, unit, price, minQty, branchId: currentStockBranchId });
       if (res.ok) {
-        setMsg(msgEl, 'Qo\'shildi. Xarajat Moliyaga avtomatik yozildi.', 'ok');
+        setMsg(msgEl, res.noQty
+          ? 'Saqlandi. Miqdor kiritilmadi — qoldiq va xarajat o\'zgarmadi.'
+          : 'Qo\'shildi. Xarajat Moliyaga avtomatik yozildi.', 'ok');
         document.getElementById('stockNameInput').value = '';
         document.getElementById('stockQtyInput').value = '';
         document.getElementById('stockPriceInput').value = '';

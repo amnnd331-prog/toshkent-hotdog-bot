@@ -8446,13 +8446,15 @@ authed('/api/stock-add', (payload, res, { userId }) => {
   if (!pool) return sendFail(res, 'Bunday filial topilmadi');
 
   const nameTrim = String(name || '').trim();
-  const qtyNum = Number(qty);
+  // Miqdor ixtiyoriy: bo'sh bo'lsa mahsulot 0 qoldiq bilan yaratiladi (mavjud bo'lsa
+  // faqat narx/chegara yangilanadi), kirim harakati va xarajat yozilmaydi.
+  const qtyNum = (qty === undefined || qty === null || String(qty).trim() === '') ? 0 : Number(qty);
   if (!nameTrim) return sendFail(res, 'Mahsulot nomini kiriting.');
   if (!Object.prototype.hasOwnProperty.call(STOCK_UNITS, unit)) {
     return sendFail(res, 'Birlikni tanlang (kg, g, l, ml, dona).');
   }
-  if (!Number.isFinite(qtyNum) || qtyNum <= 0) {
-    return sendFail(res, 'Miqdorni to\'g\'ri kiriting.');
+  if (!Number.isFinite(qtyNum) || qtyNum < 0) {
+    return sendFail(res, 'Miqdorni to\'g\'ri kiriting yoki bo\'sh qoldiring.');
   }
 
   if (price === undefined || price === null || price === '') {
@@ -8487,6 +8489,12 @@ authed('/api/stock-add', (payload, res, { userId }) => {
       addedAt: new Date().toISOString()
     };
     pool.stock.push(item);
+  }
+
+  if (qtyNum === 0) {
+    logStaffAction(ctx.owner, { userId, role: ctx.role, action: 'sklad_kirim', note: `${item.name}: miqdorsiz kiritildi` });
+    saveOwners(owners);
+    return sendOk(res, { item, noQty: true });
   }
 
   addStockMovement(pool, {
