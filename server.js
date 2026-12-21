@@ -756,6 +756,11 @@ setInterval(() => {
   let anyChanged = false;
   owners.forEach(owner => {
     if (autoSyncShiftsForOwner(owner)) anyChanged = true;
+    if (!owner.openAuditEnabled || isKitchenOpenNow(getOwnerWorkHours(owner))) return;
+    [owner, ...(owner.branches || [])].forEach(pool => {
+      const branchId = pool === owner ? null : pool.id;
+      if (openAuditRequired(owner, branchId) && openAuditIsFull(owner, pool)) alertOpenAuditPending(owner, branchId, 'katta');
+    });
   });
   if (anyChanged) saveOwners(owners);
 }, 60 * 1000);
@@ -8457,7 +8462,7 @@ authed('/api/stock-list', (payload, res, { userId }) => {
   if (!pool) return sendFail(res, 'Bunday filial topilmadi');
 
   const stock = (pool.stock || []).slice().sort((a, b) => a.name.localeCompare(b.name, 'uz'));
-  return sendOk(res, { stock, units: STOCK_UNITS, branches: ctx.owner.branches || [], branchId, openAuditEnabled: !!ctx.owner.openAuditEnabled });
+  return sendOk(res, { stock, units: STOCK_UNITS, branches: ctx.owner.branches || [], branchId, openAuditEnabled: !!ctx.owner.openAuditEnabled, openAuditWeekday: openAuditFullWeekday(ctx.owner) });
 });
 
 authed('/api/stock-add', (payload, res, { userId }) => {
@@ -8790,6 +8795,30 @@ function openAuditRequired(owner, branchId, now) {
   return pool.openAuditDay !== openAuditDayKey(owner, now);
 }
 
+// KATTA AUDIT: haftada bir marta (owner.openAuditFullWeekday, sukut — dushanba)
+// "Muhim"lar emas, skladdagi HAMMA mahsulot so'raladi. Shu kuni topshirilmagan
+// bo'lsa (dam olish yoki ega auditsiz ochgan) — keyingi ochilishda so'raladi.
+// pool.openAuditFullDay — oxirgi katta audit qilingan ish kuni.
+function openAuditFullWeekday(owner) {
+  const d = owner.openAuditFullWeekday;
+  return Number.isInteger(d) && d >= 0 && d <= 6 ? d : 1;
+}
+
+function openAuditIsFull(owner, pool, now) {
+  const today = openAuditDayKey(owner, now);
+  const at = new Date(today + 'T00:00:00.000Z');
+  const daysSince = (at.getUTCDay() - openAuditFullWeekday(owner) + 7) % 7;
+  if (!pool.openAuditFullDay) return daysSince === 0;
+  const due = new Date(at.getTime() - daysSince * 86400000).toISOString().slice(0, 10);
+  return pool.openAuditFullDay < due;
+}
+
+// Bugun so'raladigan mahsulotlar
+function openAuditTodayItems(owner, pool) {
+  if (!openAuditIsFull(owner, pool)) return openAuditItems(pool);
+  return (pool.stock || []).slice().sort((a, b) => a.name.localeCompare(b.name, 'uz'));
+}
+
 const OPEN_AUDIT_CASHIER_REASON = 'Avval kassani ochish auditini topshiring.';
 const OPEN_AUDIT_CUSTOMER_REASON = 'Oshxona hozir ochilishga tayyorlanmoqda. Bir necha daqiqadan keyin qayta urinib ko\'ring.';
 
@@ -8811,23 +8840,29 @@ function alertOpenAuditPending(owner, branchId, kind) {
   const key = `${owner.id}:${branchId || ''}:${openAuditDayKey(owner)}:${kind}`;
   if (openAuditAlerted.has(key)) return;
   openAuditAlerted.add(key);
-  const text = (kind === 'mijoz'
-    ? '⚠️ <b>Mijoz zakaz bera olmadi</b>'
-    : '🔒 <b>Kassa hali ochilmagan</b>') +
-    `\nJoy: ${escapeHtmlServer(openAuditPlaceName(owner, branchId))}\nOchilish auditi topshirilmaguncha zakazlar qabul qilinmaydi. Kassir panelini ochib, mahsulotlarni sanang.`;
+  const pool = branchId ? findBranch(owner, branchId) : owner;
+  const full = openAuditIsFull(owner, pool);
+  const count = openAuditTodayItems(owner, pool).length;
+  const title = kind === 'mijoz' ? '⚠️ <b>Mijoz zakaz bera olmadi</b>'
+    : kind === 'katta' ? '🗓 <b>Bugun katta audit</b>'
+    : '🔒 <b>Kassa hali ochilmagan</b>';
+  const text = `${title}\nJoy: ${escapeHtmlServer(openAuditPlaceName(owner, branchId))}\n` +
+    `${full ? `Katta audit: barcha ${count} ta mahsulot sanaladi.` : `Kichik audit: ${count} ta mahsulot sanaladi.`} ` +
+    (kind === 'katta'
+      ? 'Ochilishga ulgurish uchun hoziroq boshlang: audit tugamaguncha zakazlar qabul qilinmaydi.'
+      : 'Topshirilmaguncha zakazlar qabul qilinmaydi. Kassir panelini ochib, sanashni boshlang.');
   openAuditRecipients(owner, branchId).forEach(id => sendMessage(id, text));
 }
 
 // Audit davomida kiritilgan sonlar. Qabul qilingan son o'zgartirilmaydi va
 // tizimdagi son audit tugamaguncha kassirga yuborilmaydi (ko'chirib yozmasligi uchun).
-const openAuditSessions = new Map();
-function openAuditSession(owner, branchId) {
+// pool.openAuditDraft da turadi — server qayta ishga tushsa ham sanoq yo'qolmaydi.
+function openAuditSession(owner, pool) {
   const day = openAuditDayKey(owner);
-  const key = `${owner.id}:${branchId || ''}`;
-  let s = openAuditSessions.get(key);
-  if (!s || s.day !== day) { s = { day, first: new Map(), values: new Map() }; openAuditSessions.set(key, s); }
-  return s;
+  if (!pool.openAuditDraft || pool.openAuditDraft.day !== day) pool.openAuditDraft = { day, first: {}, values: {} };
+  return pool.openAuditDraft;
 }
+const hasCount = (obj, id) => Object.prototype.hasOwnProperty.call(obj, id);
 
 function openAuditBigDiff(item, actual) {
   if (item.noQty) return false; // qoldiq hali kiritilmagan — solishtiradigan son yo'q
@@ -8837,12 +8872,12 @@ function openAuditBigDiff(item, actual) {
 
 function openAuditRows(items, session) {
   return items.map(it => {
-    const actual = session.values.get(it.id);
+    const actual = session.values[it.id];
     const system = it.noQty ? null : it.qty;
     return {
       stockId: it.id, name: it.name, unit: it.unit, systemQty: system, actualQty: actual,
       diff: system === null ? 0 : Math.round((actual - system) * 1000) / 1000,
-      firstQty: session.first.has(it.id) ? session.first.get(it.id) : null,
+      firstQty: hasCount(session.first, it.id) ? session.first[it.id] : null,
       big: openAuditBigDiff(it, actual)
     };
   });
@@ -8875,14 +8910,15 @@ function openAuditContext(payload, res, userId) {
   const pool = resolveStockPool(ctx.owner, branchId);
   if (!pool) { sendFail(res, 'Bunday filial topilmadi'); return null; }
   if (!openAuditRequired(ctx.owner, branchId)) { sendFail(res, 'Audit allaqachon topshirilgan.', { alreadyDone: true }); return null; }
-  return { owners, ctx, owner: ctx.owner, branchId, pool, items: openAuditItems(pool), session: openAuditSession(ctx.owner, branchId) };
+  return { owners, ctx, owner: ctx.owner, branchId, pool, full: openAuditIsFull(ctx.owner, pool), items: openAuditTodayItems(ctx.owner, pool), session: openAuditSession(ctx.owner, pool) };
 }
 
 authed('/api/open-audit-status', (payload, res, { userId }) => {
   const a = openAuditContext(payload, res, userId);
   if (!a) return;
   return sendOk(res, {
-    items: a.items.map(it => ({ id: it.id, name: it.name, unit: it.unit, counted: a.session.values.has(it.id) })),
+    items: a.items.map(it => ({ id: it.id, name: it.name, unit: it.unit, counted: hasCount(a.session.values, it.id) })),
+    full: a.full,
     canSkip: a.ctx.role === 'egasi'
   });
 });
@@ -8892,22 +8928,20 @@ authed('/api/open-audit-count', (payload, res, { userId }) => {
   if (!a) return;
   const item = a.items.find(s => s.id === payload.stockId);
   if (!item) return sendFail(res, 'Mahsulot topilmadi.');
-  if (a.session.values.has(item.id)) return sendOk(res, { accepted: true });
+  if (hasCount(a.session.values, item.id)) return sendOk(res, { accepted: true });
   const raw = String(payload.qty === undefined || payload.qty === null ? '' : payload.qty).trim().replace(',', '.');
   const qty = Number(raw);
   if (raw === '' || !Number.isFinite(qty) || qty < 0) return sendFail(res, 'Sonni yozing. Tugagan bo\'lsa 0 yozing.');
-  if (openAuditBigDiff(item, qty) && !a.session.first.has(item.id)) {
-    a.session.first.set(item.id, qty);
-    return sendOk(res, { recount: true });
-  }
-  a.session.values.set(item.id, qty);
-  return sendOk(res, { accepted: true });
+  const recount = openAuditBigDiff(item, qty) && !hasCount(a.session.first, item.id);
+  (recount ? a.session.first : a.session.values)[item.id] = qty;
+  saveOwners(a.owners);
+  return sendOk(res, recount ? { recount: true } : { accepted: true });
 });
 
 authed('/api/open-audit-preview', (payload, res, { userId }) => {
   const a = openAuditContext(payload, res, userId);
   if (!a) return;
-  if (a.items.some(it => !a.session.values.has(it.id))) return sendFail(res, 'Hamma mahsulot sanalmagan.', { incomplete: true });
+  if (a.items.some(it => !hasCount(a.session.values, it.id))) return sendFail(res, 'Hamma mahsulot sanalmagan.', { incomplete: true });
   const rows = openAuditRows(a.items, a.session);
   return sendOk(res, { rows: rows.map(({ firstQty, ...r }) => r), needReason: rows.some(r => r.big) });
 });
@@ -8916,7 +8950,7 @@ authed('/api/open-audit-submit', (payload, res, { user, userId }) => {
   const a = openAuditContext(payload, res, userId);
   if (!a) return;
   const { owners, owner, pool, branchId, session } = a;
-  if (a.items.some(it => !session.values.has(it.id))) return sendFail(res, 'Hamma mahsulot sanalmagan.', { incomplete: true });
+  if (a.items.some(it => !hasCount(session.values, it.id))) return sendFail(res, 'Hamma mahsulot sanalmagan.', { incomplete: true });
   const rows = openAuditRows(a.items, session);
   const reason = String(payload.reason || '').trim().slice(0, 300);
   if (rows.some(r => r.big) && reason.length < 3) return sendFail(res, 'Farq sababini yozing.', { needReason: true });
@@ -8938,24 +8972,28 @@ authed('/api/open-audit-submit', (payload, res, { user, userId }) => {
   if (!pool.audits) pool.audits = [];
   pool.audits.unshift({
     id: crypto.randomBytes(4).toString('hex'), date: now.toISOString().slice(0, 10), branchId,
-    kind: 'ochilish', reason: reason || null,
+    kind: a.full ? 'katta' : 'ochilish', reason: reason || null,
     entries: rows.map(r => ({ stockId: r.stockId, name: r.name, unit: r.unit, systemQty: r.systemQty === null ? r.actualQty : r.systemQty, actualQty: r.actualQty, diff: r.diff })),
     createdBy: userId, createdAt: now.toISOString()
   });
   if (pool.audits.length > 60) pool.audits.length = 60;
   pool.openAuditDay = openAuditDayKey(owner);
-  openAuditSessions.delete(`${owner.id}:${branchId || ''}`);
+  if (a.full) pool.openAuditFullDay = pool.openAuditDay;
+  delete pool.openAuditDraft;
 
   const minus = rows.filter(r => r.diff < 0).length;
-  logStaffAction(owner, { userId, role: a.ctx.role, action: 'audit_topshirdi', note: `Ochilish auditi: ${rows.length} mahsulot${minus ? `, ${minus} ta kamomad` : ''}`, errorCount: minus });
+  logStaffAction(owner, { userId, role: a.ctx.role, action: 'audit_topshirdi', note: `${a.full ? 'Katta audit' : 'Ochilish auditi'}: ${rows.length} mahsulot${minus ? `, ${minus} ta kamomad` : ''}`, errorCount: minus });
   openShiftsAfterAudit(owner, branchId, userId);
   saveOwners(owners);
 
-  const changed = rows.filter(r => r.diff !== 0);
-  const text = `✅ <b>Ochilish auditi topshirildi</b>\nJoy: ${escapeHtmlServer(openAuditPlaceName(owner, branchId))}\nKim: ${escapeHtmlServer(displayName(user))}\nSanaldi: ${rows.length} ta mahsulot\n\n` +
+  const changed = rows.filter(r => r.diff !== 0).sort((x, y) => Number(y.big) - Number(x.big));
+  const diffLines = changed.map(r => `• ${escapeHtmlServer(r.name)}: tizimda ${r.systemQty}, sanaldi ${r.actualQty} ${r.unit} (<b>${r.diff > 0 ? '+' : ''}${r.diff}</b>)` +
+    (r.firstQty !== null && r.firstQty !== r.actualQty ? ` — birinchi marta ${r.firstQty} yozgan` : ''));
+  let shown = 0;
+  for (let len = 0; shown < diffLines.length && (len += diffLines[shown].length + 1) <= 3000; shown++);
+  const text = `✅ <b>${a.full ? 'Katta audit' : 'Ochilish auditi'} topshirildi</b>\nJoy: ${escapeHtmlServer(openAuditPlaceName(owner, branchId))}\nKim: ${escapeHtmlServer(displayName(user))}\nSanaldi: ${rows.length} ta mahsulot\n\n` +
     (changed.length
-      ? '<b>Farqlar:</b>\n' + changed.map(r => `• ${escapeHtmlServer(r.name)}: tizimda ${r.systemQty}, sanaldi ${r.actualQty} ${r.unit} (<b>${r.diff > 0 ? '+' : ''}${r.diff}</b>)` +
-        (r.firstQty !== null && r.firstQty !== r.actualQty ? ` — birinchi marta ${r.firstQty} yozgan` : '')).join('\n')
+      ? `<b>Farqlar (${changed.length} ta):</b>\n` + diffLines.slice(0, shown).join('\n') + (shown < diffLines.length ? `\n…va yana ${diffLines.length - shown} ta` : '')
       : 'Farq yo\'q') +
     (reason ? `\n\nSabab: ${escapeHtmlServer(reason)}` : '');
   ownerReportRecipientIds(owner).filter(id => id !== String(userId)).forEach(id => sendMessage(id, text));
@@ -8968,7 +9006,7 @@ authed('/api/open-audit-skip', (payload, res, { user, userId }) => {
   if (!a) return;
   if (a.ctx.role !== 'egasi') return sendFail(res, 'Auditsiz faqat ega ocha oladi.');
   a.pool.openAuditDay = openAuditDayKey(a.owner);
-  openAuditSessions.delete(`${a.owner.id}:${a.branchId || ''}`);
+  delete a.pool.openAuditDraft;
   logStaffAction(a.owner, { userId, role: 'egasi', action: 'audit_topshirdi', note: 'Kassa bugun auditsiz ochildi' });
   openShiftsAfterAudit(a.owner, a.branchId, userId);
   saveOwners(a.owners);
@@ -8987,11 +9025,25 @@ authed('/api/open-audit-toggle', (payload, res, { userId }) => {
   if (payload.enabled) {
     if (!pools.some(p => openAuditItems(p).length)) return sendFail(res, 'Avval kamida bitta mahsulotni "Muhim" deb belgilang.');
     // Ish o'rtasida kassa to'xtab qolmasin — keyingi ish kunidan boshlanadi
-    if (!owner.openAuditEnabled) pools.forEach(p => { p.openAuditDay = openAuditDayKey(owner); });
+    if (!owner.openAuditEnabled) pools.forEach(p => { p.openAuditDay = p.openAuditFullDay = openAuditDayKey(owner); });
   }
   owner.openAuditEnabled = !!payload.enabled;
   saveOwners(owners);
   return sendOk(res, { enabled: owner.openAuditEnabled });
+});
+
+authed('/api/open-audit-weekday', (payload, res, { userId }) => {
+  const owners = loadOwners();
+  const ctx = resolveOwnerContext(owners, userId);
+  if (!isOwnerRole(ctx)) return denyAccess(res, owners, userId, 'Faqat oshxona egasi o\'zgartira oladi');
+  const day = Number(payload.day);
+  if (!Number.isInteger(day) || day < 0 || day > 6) return sendFail(res, 'Hafta kunini tanlang.');
+  const owner = ctx.owner;
+  owner.openAuditFullWeekday = day;
+  // Yangi kun keyingi safar shu kun kelganda boshlanadi, bugun kutilmaganda chiqmaydi
+  [owner, ...(owner.branches || [])].forEach(p => { p.openAuditFullDay = openAuditDayKey(owner); });
+  saveOwners(owners);
+  return sendOk(res, { day, dayName: UZ_WEEKDAYS[day] });
 });
 
 authed('/api/stock-key-toggle', (payload, res, { userId }) => {

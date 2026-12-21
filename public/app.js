@@ -5409,7 +5409,7 @@ const tg = window.Telegram && window.Telegram.WebApp;
       el.innerHTML = `
         <div class="kartochka">
           <h2>🔒 Kassa yopiq</h2>
-          <div class="bosh">Zakaz qabul qilishdan oldin ${items.length} ta mahsulotni sanang. Mijozlar ham hozir zakaz bera olmaydi.</div>
+          <div class="bosh">${res.full ? `<b>Bugun katta audit:</b> skladdagi barcha ${items.length} ta mahsulotni sanang.` : `Zakaz qabul qilishdan oldin ${items.length} ta mahsulotni sanang.`} Mijozlar ham hozir zakaz bera olmaydi.</div>
           <button class="btn" id="oaStartBtn" style="margin-top:14px;">${started ? 'Auditni davom ettirish' : 'Auditni boshlash'}</button>
           ${res.canSkip ? `<button class="btn ikkinchi" id="oaSkipBtn" style="margin-top:8px;">Bugun auditsiz ochish (faqat ega)</button>` : ''}
           <div class="xabar" id="oaMsg"></div>
@@ -5437,7 +5437,7 @@ const tg = window.Telegram && window.Telegram.WebApp;
       const countedN = items.filter(x => x.counted).length;
       el.innerHTML = `
         <div class="kartochka">
-          <div class="bosh">${countedN + 1} / ${items.length}</div>
+          <div class="bosh">${res.full ? 'Katta audit · ' : ''}${countedN + 1} / ${items.length}</div>
           <div class="stock-level-track"><div class="stock-level-fill" style="width:${Math.round(countedN / items.length * 100)}%;"></div></div>
           <h2 style="margin-top:14px;">${escapeHtml(it.name)}</h2>
           <label class="field-label" for="oaQtyInput">Hozir qancha bor? (${escapeHtml(it.unit)})</label>
@@ -7115,13 +7115,22 @@ const tg = window.Telegram && window.Telegram.WebApp;
   }
 
   // Ega sozlamasi: kassani ochishdan oldin "Muhim" mahsulotlarni majburiy sanash
-  function renderOpenAuditSetting(enabled) {
+  const OPEN_AUDIT_WEEKDAYS = [[1, 'Dushanba'], [2, 'Seshanba'], [3, 'Chorshanba'], [4, 'Payshanba'], [5, 'Juma'], [6, 'Shanba'], [0, 'Yakshanba']];
+  function renderOpenAuditSetting(enabled, weekday) {
     const box = document.getElementById('openAuditSetting');
     if (!box) return;
     box.innerHTML = `
       <label class="check-label"><input type="checkbox" id="openAuditToggle" ${enabled ? 'checked' : ''}> Kassani ochishdan oldin audit majburiy</label>
-      <div class="staff-hint">Har kuni kassir "★ Muhim" mahsulotlarni sanamaguncha zakaz qabul qilinmaydi, mijozlarniki ham. Yoqilganda keyingi ish kunidan boshlanadi.</div>
+      <div class="staff-hint">Kassir mahsulotlarni sanamaguncha zakaz qabul qilinmaydi, mijozlarniki ham. Yoqilganda keyingi ish kunidan boshlanadi.<br><b>Kichik audit</b> — har kuni, faqat "★ Muhim" mahsulotlar.<br><b>Katta audit</b> — haftada bir kun, skladdagi barcha mahsulotlar.</div>
+      <label class="field-label" for="openAuditWeekday" style="margin-top:10px;">Katta audit kuni</label>
+      <select id="openAuditWeekday">${OPEN_AUDIT_WEEKDAYS.map(([v, l]) => `<option value="${v}" ${v === weekday ? 'selected' : ''}>${l}</option>`).join('')}</select>
       <div class="xabar" id="openAuditToggleMsg"></div>`;
+    const daySel = document.getElementById('openAuditWeekday');
+    daySel.onchange = async () => {
+      const r = await apiPost('/api/open-audit-weekday', { day: Number(daySel.value) });
+      if (r.ok) weekday = r.day; else daySel.value = String(weekday);
+      setMsg(document.getElementById('openAuditToggleMsg'), r.ok ? `Saqlandi. Katta audit: ${r.dayName}.` : (r.reason || 'Xatolik yuz berdi.'), r.ok ? 'ok' : 'err');
+    };
     const cb = document.getElementById('openAuditToggle');
     cb.onchange = async () => {
       cb.disabled = true;
@@ -7142,7 +7151,7 @@ const tg = window.Telegram && window.Telegram.WebApp;
     stockState.stock = res.ok ? res.stock : [];
     const canTransfer = currentStockRole === 'egasi' && !currentStockBranchId && branchState.branches.length > 0;
     el.innerHTML = stockListHtml(stockState.stock, currentStockRole === 'egasi', canTransfer);
-    if (res.ok && currentStockRole === 'egasi') renderOpenAuditSetting(!!res.openAuditEnabled);
+    if (res.ok && currentStockRole === 'egasi') renderOpenAuditSetting(!!res.openAuditEnabled, res.openAuditWeekday);
     el.querySelectorAll('[data-key-stock-id]').forEach(btn => {
       btn.addEventListener('click', async () => {
         btn.disabled = true;
