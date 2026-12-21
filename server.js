@@ -12920,16 +12920,16 @@ function drinkVolume(text) {
   const m = /(?:^|[^\d.])(\d(?:\.\d+)?)(?![\d.])/.exec(t);
   return m ? Number(m[1]) : null;
 }
-function applyDrinkCosts(pool) {
+function applyDrinkCosts(pool, list = DRINK_COSTS) {
   const wrote = [], differs = [], seen = new Set();
   for (const dish of (pool.menu || [])) {
     for (const option of (Array.isArray(dish.prices) && dish.prices.length ? dish.prices : [null])) {
       const name = option && option.label ? `${dish.name} ${option.label}` : dish.name;
       const text = plainName(name);
-      const d = DRINK_COSTS.find(x => x.is(text, drinkVolume(name)));
+      const price = Number(option ? option.price : dish.price);
+      const d = list.find(x => x.is(text, drinkVolume(name), price));
       if (!d) continue;
       seen.add(d);
-      const price = Number(option ? option.price : dish.price);
       if (price !== d.price) { differs.push(`${name}: menyuda ${fmtNum(price)}, ro'yxatda ${fmtNum(d.price)}`); continue; }
       const holder = option || dish;
       const own = [holder.recipe, dish.recipe].find(r => Array.isArray(r) && r.length);
@@ -12949,7 +12949,42 @@ function applyDrinkCosts(pool) {
       wrote.push(`${name}: kelish ${fmtNum(d.cost)}, sotuv ${fmtNum(price)}`);
     }
   }
-  return { wrote, differs, missing: DRINK_COSTS.filter(d => !seen.has(d)).map(d => `${d.title} — ${fmtNum(d.price)}`) };
+  return { wrote, differs, missing: list.filter(d => !seen.has(d)).map(d => `${d.title} — ${fmtNum(d.price)}`) };
+}
+
+// BIR MARTALIK (2026-12): temir bankadagi Pepsi/Cola ("balnichni") kelish narxi — 5 000.
+// Menyuga yangi taom qo'shilmaydi: topilmasa egaga menyudagi gazli ichimliklar aytiladi.
+const CAN_COST_FLAG = path.join(DATA_DIR, 'seed-banka-ichimlik-2026-12.done');
+const CAN_WORD = /\b(banka(da|li)?|b[ao]no?chn\S*|bal+o?n\S*|jestyan\S*|temir)\b/;
+const CAN_DRINKS = [{
+  title: 'Pepsi / Cola banka', cost: 5000, price: 10000,
+  is: (t, v, price) => /\b(balnich|banochn)/.test(t) || (GAZLI.test(t) && !/\b(butulka|butilka|shisha)\b/.test(t) &&
+    (CAN_WORD.test(t) || (price === 10000 && (v === null || v < 0.45))))
+}];
+function seedCanDrinkCost() {
+  if (fs.existsSync(CAN_COST_FLAG)) return;
+  const owners = loadOwners();
+  const targets = owners.filter(o => /toshkent\s*hot[\s-]*dog/i.test((o.profile && o.profile.name) || ''));
+  if (!targets.length) return;
+  const messages = [];
+  for (const owner of targets) {
+    for (const pool of [owner, ...(owner.branches || []).filter(b => Array.isArray(b.menu))]) {
+      if (!pool.stock) pool.stock = [];
+      const { wrote, differs, missing } = applyDrinkCosts(pool, CAN_DRINKS);
+      const place = pool === owner ? (owner.centralBranchName || 'Markaziy') : pool.name;
+      const lines = [...wrote.map(x => `✅ ${x}`), ...differs.map(x => `⚠️ ${x}`)];
+      if (missing.length) {
+        const soda = (pool.menu || []).filter(m => GAZLI.test(plainName(m.name)))
+          .map(m => `${m.name}: ${(m.prices && m.prices.length ? m.prices : [m]).map(p => `${p.label ? p.label + ' ' : ''}${fmtNum(p.price)}`).join(', ')}`);
+        lines.push('❌ Menyuda topilmadi, hech narsa yozilmadi.', ...(soda.length ? ['Menyudagi gazli ichimliklar:', ...soda.map(x => `• ${x}`)] : []));
+      }
+      console.log(`[banka] owner=${owner.id} ${place}: yozildi ${wrote.length}, farq ${differs.length}, topilmadi ${missing.length}`);
+      messages.push([owner.id, `🥤 <b>Banka Pepsi/Cola kelish narxi: ${escapeHtmlServer(place)}</b>\n\n${lines.map(escapeHtmlServer).join('\n')}`]);
+    }
+  }
+  saveOwners(owners);
+  fs.writeFileSync(CAN_COST_FLAG, new Date().toISOString());
+  messages.forEach(([id, text]) => sendMessage(id, text).catch(() => {}));
 }
 
 function seedOwnerRecipes() {
@@ -13060,6 +13095,7 @@ server.listen(PORT, async () => {
   rotateWeakOwnerPasswords().catch(e => console.error('Standart parollarni almashtirishda xatolik:', e.message));
   try { markLegacyNoQtyItems(); } catch (e) { console.error('[sklad] belgilash xatosi:', e.message); }
   try { seedOwnerRecipes(); } catch (e) { console.error('[retsept] xatolik:', e.message); }
+  try { seedCanDrinkCost(); } catch (e) { console.error('[banka] xatolik:', e.message); }
   try { addOneTimeDrinks(); } catch (e) { console.error('[ichimliklar] xatolik:', e.message); }
 
   try {
