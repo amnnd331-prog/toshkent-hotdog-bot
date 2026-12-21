@@ -4382,7 +4382,7 @@ const tg = window.Telegram && window.Telegram.WebApp;
         <div>
           <div class="m-name">${escapeHtml(m.name)} ${m.available === false ? '<span class="badge unpaid">Nofaol</span>' : ''}</div>
           ${m.category ? `<div class="m-cat">${escapeHtml(m.category)}</div>` : ''}
-          <div class="m-price">${Array.isArray(m.prices) && m.prices.length ? m.prices.map((p, idx) => `${escapeHtml(variantLabel(p, idx))}: ${fmtNum(p.price)} so'm`).join(' · ') : `${fmtNum(m.price)} so'm`}${m.directStockId ? ` · to'g'ridan sklad ${icon('check', 'icon-xs icon-success')}` : (m.recipe && m.recipe.length ? ` · retsept ${icon('check', 'icon-xs icon-success')}` : '')}</div>
+          <div class="m-price">${Array.isArray(m.prices) && m.prices.length ? m.prices.map((p, idx) => `${escapeHtml(variantLabel(p, idx))}: ${fmtNum(p.price)} so'm`).join(' · ') : `${fmtNum(m.price)} so'm`}${m.directStockId ? ` · to'g'ridan sklad ${icon('check', 'icon-xs icon-success')}` : (m.recipe && m.recipe.length ? (m.recipe.some(r => !(r.qty > 0)) ? ' · retsept: miqdorlari to\'liq emas' : ` · retsept ${icon('check', 'icon-xs icon-success')}`) : '')}</div>
           ${m.directStockId ? '' : (m.prepMinutes || m.prepMinutesAuto
             ? `<div class="m-cat">⏱ ${fmtNum(m.prepMinutes || m.prepMinutesAuto)} daq tayyorlanadi</div>`
             : `<div class="m-cat" style="color:#B26A00;">⏱ Tayyorlanish vaqti belgilanmagan</div>`)}
@@ -8915,8 +8915,11 @@ const tg = window.Telegram && window.Telegram.WebApp;
     const rowsHtml = recipeEditorStock.length
       ? recipeEditorStock.map(s => `
           <div class="recipe-row">
-            <div class="recipe-name">${escapeHtml(s.name)} <span class="recipe-unit">(${escapeHtml(s.unit)})</span></div>
-            <input type="text" inputmode="decimal" data-recipe-qty="${escapeHtml(s.id)}" placeholder="0" value="${existingMap[s.id] != null ? existingMap[s.id] : ''}">
+            <label class="recipe-name" style="display:flex; align-items:center; gap:8px; min-height:44px;">
+              <input type="checkbox" data-recipe-use="${escapeHtml(s.id)}" ${existingMap[s.id] != null ? 'checked' : ''} style="width:18px; height:18px; flex-shrink:0; margin:0;">
+              <span>${escapeHtml(s.name)} <span class="recipe-unit">(${escapeHtml(s.unit)})</span></span>
+            </label>
+            <input type="text" inputmode="decimal" data-recipe-qty="${escapeHtml(s.id)}" placeholder="—" value="${existingMap[s.id] > 0 ? existingMap[s.id] : ''}">
             ${unitConversionPair(s.unit) ? `<button type="button" class="row-action-btn brand" data-recipe-convert="${escapeHtml(s.id)}" data-recipe-unit="${escapeHtml(s.unit)}" title="kg/gramm, litr/ml hisoblagich">${icon('repeat', 'icon-xs')}</button>` : ''}
           </div>
         `).join('')
@@ -8925,7 +8928,7 @@ const tg = window.Telegram && window.Telegram.WebApp;
     const overlay = openOverlay(`
       <div class="modal" style="max-width:380px; max-height:80vh; overflow:auto;">
         <h3>Retsept: ${escapeHtml(menuItem.name)}</h3>
-        <p>Har bir taom uchun sarflanadigan miqdorni kiriting (bo'sh = ishlatilmaydi).</p>
+        <p>Taomga ketadigan mahsulotlarni belgilang va bitta taomga sarfini yozing. Miqdorni keyin yozsa ham bo'ladi, unda u skladdan ayirilmaydi.</p>
         <div>${rowsHtml}</div>
         <div class="xabar" id="recipeMsg"></div>
         <div class="btn-row">
@@ -8941,23 +8944,32 @@ const tg = window.Telegram && window.Telegram.WebApp;
         const unit = btn.getAttribute('data-recipe-unit');
         openUnitConverter(unit, (value) => {
           const inp = overlay.querySelector(`[data-recipe-qty="${id}"]`);
-          if (inp) inp.value = String(value);
+          if (inp) { inp.value = String(value); useBox(id).checked = true; }
         });
       });
     });
+    const useBox = id => overlay.querySelector(`[data-recipe-use="${id}"]`);
+    // Miqdor yozilsa belgi o'zi qo'yiladi, belgi olinsa miqdor tozalanadi
+    overlay.querySelectorAll('[data-recipe-qty]').forEach(inp => inp.addEventListener('input', () => {
+      if (inp.value.trim()) useBox(inp.getAttribute('data-recipe-qty')).checked = true;
+    }));
+    overlay.querySelectorAll('[data-recipe-use]').forEach(cb => cb.addEventListener('change', () => {
+      if (!cb.checked) overlay.querySelector(`[data-recipe-qty="${cb.getAttribute('data-recipe-use')}"]`).value = '';
+    }));
 
     document.getElementById('recipeCancelBtn').onclick = () => overlay.remove();
     document.getElementById('recipeSaveBtn').onclick = async () => {
       const recipe = [];
-      overlay.querySelectorAll('[data-recipe-qty]').forEach(inp => {
-        const val = inp.value.trim();
-        if (!val) return;
-        const num = Number(val);
-        if (Number.isFinite(num) && num > 0) {
-          recipe.push({ stockId: inp.getAttribute('data-recipe-qty'), qty: num });
-        }
-      });
       const msgEl = document.getElementById('recipeMsg');
+      let badName = null;
+      overlay.querySelectorAll('[data-recipe-qty]').forEach(inp => {
+        const id = inp.getAttribute('data-recipe-qty');
+        if (!useBox(id).checked) return;
+        const num = Number(inp.value.trim().replace(',', '.') || 0);
+        if (!Number.isFinite(num) || num < 0) { badName = badName || (recipeEditorStock.find(s => s.id === id) || {}).name; return; }
+        recipe.push({ stockId: id, qty: num });
+      });
+      if (badName) { setMsg(msgEl, `${badName}: miqdorni to'g'ri yozing yoki bo'sh qoldiring.`, 'err'); return; }
       setMsg(msgEl, 'Saqlanmoqda...');
       const res = await apiPost('/api/menu-set-recipe', { menuId: recipeEditorMenuId, recipe, branchId: recipeEditorBranchId });
       if (res.ok) {

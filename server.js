@@ -1322,6 +1322,7 @@ function comboStockNeeds(owner, combo, comboQty) {
     }
     const recipe = Array.isArray(menuItem.recipe) ? menuItem.recipe : [];
     for (const ing of recipe) {
+      if (!(ing.qty > 0)) continue;
       needs.push({ stockId: ing.stockId, qty: Math.round(ing.qty * unitsNeeded * 1000) / 1000, viaName: menuItem.name });
     }
   }
@@ -2901,7 +2902,7 @@ async function sendRecipeIngredientList(ctx, chatId, menuItem) {
   const recipe = Array.isArray(menuItem.recipe) ? menuItem.recipe : [];
   const rows = stock.slice(0, 40).map(s => {
     const existing = recipe.find(r => r.stockId === s.id);
-    const label = existing ? `${s.name} ✅ (${existing.qty} ${s.unit})` : `${s.name} (${s.unit})`;
+    const label = existing ? `${s.name} ✅ (${existing.qty > 0 ? `${existing.qty} ${s.unit}` : 'miqdorsiz'})` : `${s.name} (${s.unit})`;
     return [{ text: label, callback_data: `sk:recipe:ing:${menuItem.id}:${s.id}` }];
   });
   rows.push([{ text: '✅ Tugatish', callback_data: `sk:recipe:done:${menuItem.id}` }]);
@@ -4563,8 +4564,8 @@ function menuItemUnitCost(owner, menuItem) {
   let cost = 0;
   for (const ing of recipe) {
     const stockItem = (owner.stock || []).find(s => s.id === ing.stockId);
-    if (!stockItem) return null;
-    cost += ing.qty * (stockItem.price || 0);
+    if (!stockItem || !(ing.qty > 0) || !(stockItem.price > 0)) return null;
+    cost += ing.qty * stockItem.price;
   }
   return cost;
 }
@@ -7119,7 +7120,7 @@ authed('/api/customer-order', async (payload, res, { user, userId }) => {
     const recipe = (menuItem && Array.isArray(menuItem.recipe)) ? menuItem.recipe : [];
     for (const ing of recipe) {
       const stockItem = findStockItem(stockPool, ing.stockId);
-      if (!stockItem) continue;
+      if (!stockItem || !(ing.qty > 0)) continue;
       const consumeQty = Math.round(ing.qty * it.qty * 1000) / 1000;
       stockItem.qty = Math.max(0, Math.round((stockItem.qty - consumeQty) * 1000) / 1000);
       addStockMovement(stockPool, {
@@ -7452,7 +7453,7 @@ authed('/api/create-order', async (payload, res, { user, userId }) => {
     const recipe = (menuItem && Array.isArray(menuItem.recipe)) ? menuItem.recipe : [];
     for (const ing of recipe) {
       const stockItem = findStockItem(stockPool, ing.stockId);
-      if (!stockItem) continue;
+      if (!stockItem || !(ing.qty > 0)) continue;
       const consumeQty = Math.round(ing.qty * it.qty * 1000) / 1000;
       stockItem.qty = Math.max(0, Math.round((stockItem.qty - consumeQty) * 1000) / 1000);
       addStockMovement(stockPool, {
@@ -8748,8 +8749,9 @@ authed('/api/menu-set-recipe', (payload, res, { userId }) => {
   for (const r of recipe) {
     const stockItem = findStockItem(stockPool, r.stockId);
     if (!stockItem) return sendFail(res, 'Retseptda mavjud bo\'lmagan sklad mahsuloti bor.');
-    const qtyNum = Number(r.qty);
-    if (!Number.isFinite(qtyNum) || qtyNum <= 0) return sendFail(res, 'Retsept miqdori musbat son bo\'lishi kerak.');
+    // 0 — mahsulot tarkibda bor, lekin miqdori hali kiritilmagan (skladdan ayirilmaydi)
+    const qtyNum = Number(r.qty || 0);
+    if (!Number.isFinite(qtyNum) || qtyNum < 0) return sendFail(res, 'Retsept miqdori noto\'g\'ri. Son yozing yoki bo\'sh qoldiring.');
     cleanRecipe.push({ stockId: r.stockId, qty: qtyNum });
   }
 
@@ -12657,6 +12659,88 @@ function addOneTimeDrinks() {
   }
 }
 
+// BIR MARTALIK: egasi yuborgan ro'yxat bo'yicha (2026-12) "To'rt sasiskali HOT-DOG"
+// mahsulotlari skladga va shu taom retseptiga qo'shiladi. Egasi so'rovi bilan qoldiq,
+// narx va retsept miqdorlari kiritilmaydi (sasiska soni ro'yxatda bor edi — 4 dona).
+// Skladda bor mahsulot takrorlanmaydi, taomning mavjud retseptiga tegilmaydi.
+const ONE_TIME_RECIPE_FLAG = path.join(DATA_DIR, 'seed-tort-sasiskali-2026-12.done');
+const ONE_TIME_RECIPE = [
+  { name: 'Bolchka', unit: 'dona', same: /^b[uo]l+[ao]?chka/ },
+  { name: 'Bodring', unit: 'kg', same: /^bodring$/ },
+  { name: 'Pamidor', unit: 'kg', same: /^p[ao]midor$/ },
+  { name: 'Sasiska', unit: 'dona', qty: 4, same: /^s[ao]s[iy]ska$/ },
+  { name: 'Chesnochni sous', unit: 'kg', same: /^ch[ei]sno[ck]\S*( sous?)?$/ },
+  { name: 'Ketchup', unit: 'kg', same: /^k[ei]t?chup$/ },
+  { name: 'Sirni sous', unit: 'kg', same: /^sirn\S*( sous?)$/ },
+  { name: 'Salat', unit: 'kg', same: /^salat$/ },
+  { name: 'Tamat sous', unit: 'kg', same: /^t[ao]mat( sous?)?$/ },
+  { name: 'Padnos qog\'oz', unit: 'dona', same: /^p[ao]dnos qogoz$/ },
+  { name: 'Salfetka nabor', unit: 'dona', same: /^salfetka( nabor)?$/ },
+  { name: 'Chili', unit: 'kg', same: /^chil+i$/ }
+];
+
+function plainName(s) {
+  return String(s || '').toLowerCase().replace(/['‘’ʻʼ`´]/g, '').replace(/\s+/g, ' ').trim();
+}
+
+// Menyudan shu taomni topish: nomida "to'rt"/"4" va sasiska/hot-dog. Aniq bittasi
+// topilmasa null — boshqa taomga adashib yozib qo'ymaslik uchun.
+function findFourSausageDish(menu) {
+  let found = (menu || []).filter(m => {
+    const n = plainName(m.name);
+    return !m.directStockId && /(^|[^0-9])4([^0-9]|$)|tort|turt|тўрт|турт|четыр/.test(n) &&
+      /s[ao]s[iy]s|сосис|сасис|[hx]ot[ -]?dog|хот[ -]?дог/.test(n);
+  });
+  if (found.length > 1) found = found.filter(m => Number(m.price) === 25000);
+  return found.length === 1 ? found[0] : null;
+}
+
+function addOneTimeRecipe() {
+  if (fs.existsSync(ONE_TIME_RECIPE_FLAG)) return;
+  const owners = loadOwners();
+  const targets = owners.filter(o => /toshkent\s*hot[\s-]*dog/i.test((o.profile && o.profile.name) || ''));
+  if (!targets.length) { console.log('[retsept] "Toshkent Hotdog" egasi topilmadi — hech narsa qo\'shilmadi'); return; }
+  const reports = [];
+  for (const owner of targets) {
+    const lines = [];
+    const pools = [owner, ...(owner.branches || []).filter(b => Array.isArray(b.menu))];
+    for (const pool of pools) {
+      if (!pool.stock) pool.stock = [];
+      let added = 0;
+      const recipe = ONE_TIME_RECIPE.map(p => {
+        const exact = pool.stock.find(s => plainName(s.name) === plainName(p.name));
+        const alike = pool.stock.filter(s => p.same.test(plainName(s.name)));
+        let item = exact || (alike.length === 1 ? alike[0] : null);
+        if (!item) {
+          item = {
+            id: crypto.randomBytes(4).toString('hex'), name: p.name, qty: 0, unit: p.unit, price: null, minQty: null,
+            noQty: true, lowStockAlertSent: false, addedAt: new Date().toISOString()
+          };
+          pool.stock.push(item);
+          added++;
+        }
+        // Qoldig'i yuritilayotgan mahsulotga son yozilmaydi: aks holda taom kutilmaganda
+        // "Tugagan" bo'lib qolishi mumkin. Egasi o'zi yozadi.
+        return { stockId: item.id, qty: (p.qty && item.noQty && item.unit === p.unit) ? p.qty : 0 };
+      });
+      const dish = findFourSausageDish(pool.menu);
+      const place = pool === owner ? (owner.centralBranchName || 'Markaziy') : pool.name;
+      let note;
+      if (!dish) note = 'taom menyuda topilmadi, retsept yozilmadi';
+      else if (Array.isArray(dish.recipe) && dish.recipe.length) note = `"${dish.name}" retsepti oldindan bor, tegilmadi`;
+      else { dish.recipe = recipe; note = `"${dish.name}" retseptiga yozildi`; }
+      lines.push(`• ${escapeHtmlServer(place)}: skladga ${added} ta yangi mahsulot, ${escapeHtmlServer(note)}`);
+      console.log(`[retsept] owner=${owner.id} ${place}: +${added}, ${note}`);
+    }
+    reports.push({ owner, lines });
+  }
+  saveOwners(owners);
+  fs.writeFileSync(ONE_TIME_RECIPE_FLAG, new Date().toISOString());
+  for (const { owner, lines } of reports) {
+    sendMessage(owner.id, `📦 <b>To'rt sasiskali HOT-DOG mahsulotlari</b>\n\n${lines.join('\n')}\n\nMiqdor va narxlar kiritilmagan. Ombor bo'limida to'ldirishingiz mumkin.`).catch(() => {});
+  }
+}
+
 // Miqdor ixtiyoriy bo'lgan, lekin noQty belgisi hali yo'q versiyada (2026-12-21)
 // miqdorsiz yaratilgan mahsulotlarni belgilash: qoldiq 0 va bironta harakati yo'q.
 function markLegacyNoQtyItems() {
@@ -12706,6 +12790,7 @@ server.listen(PORT, async () => {
 
   rotateWeakOwnerPasswords().catch(e => console.error('Standart parollarni almashtirishda xatolik:', e.message));
   try { markLegacyNoQtyItems(); } catch (e) { console.error('[sklad] belgilash xatosi:', e.message); }
+  try { addOneTimeRecipe(); } catch (e) { console.error('[retsept] xatolik:', e.message); }
   try { addOneTimeDrinks(); } catch (e) { console.error('[ichimliklar] xatolik:', e.message); }
 
   try {
