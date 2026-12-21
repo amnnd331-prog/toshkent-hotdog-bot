@@ -4375,6 +4375,19 @@ const tg = window.Telegram && window.Telegram.WebApp;
     listEl.innerHTML = staffListHtml(res.ok ? res.staff : []);
   }
 
+  // Taomdagi barcha retseptlar: har narxniki alohida bo'lsa — hammasi
+  function dishRecipes(m) {
+    const own = (m.prices || []).map(p => p.recipe).filter(r => r && r.length);
+    return own.length ? own : (m.recipe && m.recipe.length ? [m.recipe] : []);
+  }
+  function recipeStateHtml(m) {
+    const list = dishRecipes(m);
+    if (!list.length) return '';
+    const total = (m.prices || []).length;
+    if (total && list.length < total && !(m.recipe && m.recipe.length)) return ` · retsept: ${list.length}/${total} narxda`;
+    return list.some(r => r.some(x => !(x.qty > 0))) ? ' · retsept: miqdorlari to\'liq emas' : ` · retsept ${icon('check', 'icon-xs icon-success')}`;
+  }
+
   function ownerMenuListHtml(menu) {
     if (!menu || !menu.length) return `<div class="bosh">Menyu hali bo'sh.</div>`;
     return menu.map(m => `
@@ -4382,7 +4395,7 @@ const tg = window.Telegram && window.Telegram.WebApp;
         <div>
           <div class="m-name">${escapeHtml(m.name)} ${m.available === false ? '<span class="badge unpaid">Nofaol</span>' : ''}</div>
           ${m.category ? `<div class="m-cat">${escapeHtml(m.category)}</div>` : ''}
-          <div class="m-price">${Array.isArray(m.prices) && m.prices.length ? m.prices.map((p, idx) => `${escapeHtml(variantLabel(p, idx))}: ${fmtNum(p.price)} so'm`).join(' · ') : `${fmtNum(m.price)} so'm`}${m.directStockId ? ` · to'g'ridan sklad ${icon('check', 'icon-xs icon-success')}` : (m.recipe && m.recipe.length ? (m.recipe.some(r => !(r.qty > 0)) ? ' · retsept: miqdorlari to\'liq emas' : ` · retsept ${icon('check', 'icon-xs icon-success')}`) : '')}</div>
+          <div class="m-price">${Array.isArray(m.prices) && m.prices.length ? m.prices.map((p, idx) => `${escapeHtml(variantLabel(p, idx))}: ${fmtNum(p.price)} so'm`).join(' · ') : `${fmtNum(m.price)} so'm`}${m.directStockId ? ` · to'g'ridan sklad ${icon('check', 'icon-xs icon-success')}` : recipeStateHtml(m)}</div>
           ${m.directStockId ? '' : (m.prepMinutes || m.prepMinutesAuto
             ? `<div class="m-cat">⏱ ${fmtNum(m.prepMinutes || m.prepMinutesAuto)} daq tayyorlanadi</div>`
             : `<div class="m-cat" style="color:#B26A00;">⏱ Tayyorlanish vaqti belgilanmagan</div>`)}
@@ -5102,7 +5115,7 @@ const tg = window.Telegram && window.Telegram.WebApp;
         let rest = String(x.name).trim();
         if (rest.toLowerCase().startsWith(title.toLowerCase())) rest = rest.slice(title.length).replace(/^[\s\-–—:,]+/, '');
         if (Array.isArray(x.prices) && x.prices.length) {
-          x.prices.forEach((p, idx) => rows.push({ key: cartKeyFor(x.id, p.id), label: rest ? `${rest} · ${variantLabel(p, idx)}` : variantLabel(p, idx), price: p.price, outOfStock: !!x.outOfStock }));
+          x.prices.forEach((p, idx) => rows.push({ key: cartKeyFor(x.id, p.id), label: rest ? `${rest} · ${variantLabel(p, idx)}` : variantLabel(p, idx), price: p.price, outOfStock: !!(x.outOfStock || p.outOfStock) }));
         } else {
           rows.push({ key: x.id, label: rest || String(x.name).trim(), price: x.price, outOfStock: !!x.outOfStock });
         }
@@ -5302,6 +5315,7 @@ const tg = window.Telegram && window.Telegram.WebApp;
             ${m.prices.map((p, idx) => {
               const key = cartKeyFor(m.id, p.id);
               const vQty = cashierState.cart[key] || 0;
+              if (p.outOfStock) return `<div class="price-variant-row is-out"><span class="price-variant-label">${escapeHtml(variantLabel(p, idx))} — ${fmtNum(p.price)} so'm</span><span class="badge warning">Tugagan</span></div>`;
               return `
                 <div class="price-variant-row">
                   <span class="price-variant-label">${escapeHtml(variantLabel(p, idx))} — ${fmtNum(p.price)} so'm</span>
@@ -6536,9 +6550,9 @@ const tg = window.Telegram && window.Telegram.WebApp;
       <div class="menu-item">
         <div>
           <div class="m-name">${escapeHtml(m.name)}</div>
-          ${m.recipe && m.recipe.length ? `<div class="m-cat">Retsept mavjud ${icon('check', 'icon-xs icon-success')}</div>` : ''}
+          ${dishRecipes(m).length ? `<div class="m-cat">Retsept mavjud ${icon('check', 'icon-xs icon-success')}</div>` : ''}
         </div>
-        <button type="button" data-pick-recipe-id="${escapeHtml(m.id)}" class="row-action-btn brand">${m.recipe && m.recipe.length ? "Tahrirlash" : "Qo'shish"}</button>
+        <button type="button" data-pick-recipe-id="${escapeHtml(m.id)}" class="row-action-btn brand">${dishRecipes(m).length ? "Tahrirlash" : "Qo'shish"}</button>
       </div>
     `).join('');
     listEl.querySelectorAll('[data-pick-recipe-id]').forEach(btn => {
@@ -8918,9 +8932,12 @@ const tg = window.Telegram && window.Telegram.WebApp;
     renderRecipeEditorOverlay(menuItem);
   }
 
-  function renderRecipeEditorOverlay(menuItem) {
+  function renderRecipeEditorOverlay(menuItem, priceId) {
+    const options = Array.isArray(menuItem.prices) ? menuItem.prices : [];
+    const option = options.length ? (options.find(p => p.id === priceId) || options[0]) : null;
+    const current = option && option.recipe && option.recipe.length ? option.recipe : (menuItem.recipe || []);
     const existingMap = {};
-    (menuItem.recipe || []).forEach(r => { existingMap[r.stockId] = r.qty; });
+    current.forEach(r => { existingMap[r.stockId] = r.qty; });
     const rowsHtml = recipeEditorStock.length
       ? recipeEditorStock.map(s => `
           <div class="recipe-row">
@@ -8937,6 +8954,8 @@ const tg = window.Telegram && window.Telegram.WebApp;
     const overlay = openOverlay(`
       <div class="modal" style="max-width:380px; max-height:80vh; overflow:auto;">
         <h3>Retsept: ${escapeHtml(menuItem.name)}</h3>
+        ${option ? `<label class="field-label" for="recipeOptionSelect">Qaysi narx uchun</label>
+        <select id="recipeOptionSelect">${options.map((p, idx) => `<option value="${escapeHtml(p.id)}" ${p.id === option.id ? 'selected' : ''}>${escapeHtml(variantLabel(p, idx))} — ${fmtNum(p.price)} so'm</option>`).join('')}</select>` : ''}
         <p>Taomga ketadigan mahsulotlarni belgilang va bitta taomga sarfini yozing. Miqdorni keyin yozsa ham bo'ladi, unda u skladdan ayirilmaydi.</p>
         <div>${rowsHtml}</div>
         <div class="xabar" id="recipeMsg"></div>
@@ -8957,6 +8976,15 @@ const tg = window.Telegram && window.Telegram.WebApp;
         });
       });
     });
+    let dirty = false;
+    overlay.addEventListener('input', e => { if (e.target.id !== 'recipeOptionSelect') dirty = true; });
+    const optionSelect = document.getElementById('recipeOptionSelect');
+    if (optionSelect) optionSelect.onchange = () => {
+      const target = optionSelect.value;
+      if (dirty && !confirm('Saqlanmagan o\'zgarishlar yo\'qoladi. Boshqa narxga o\'tasizmi?')) { optionSelect.value = option.id; return; }
+      overlay.remove();
+      renderRecipeEditorOverlay(menuItem, target);
+    };
     const useBox = id => overlay.querySelector(`[data-recipe-use="${id}"]`);
     // Miqdor yozilsa belgi o'zi qo'yiladi, belgi olinsa miqdor tozalanadi
     overlay.querySelectorAll('[data-recipe-qty]').forEach(inp => inp.addEventListener('input', () => {
@@ -8980,7 +9008,7 @@ const tg = window.Telegram && window.Telegram.WebApp;
       });
       if (badName) { setMsg(msgEl, `${badName}: miqdorni to'g'ri yozing yoki bo'sh qoldiring.`, 'err'); return; }
       setMsg(msgEl, 'Saqlanmoqda...');
-      const res = await apiPost('/api/menu-set-recipe', { menuId: recipeEditorMenuId, recipe, branchId: recipeEditorBranchId });
+      const res = await apiPost('/api/menu-set-recipe', { menuId: recipeEditorMenuId, recipe, priceId: option ? option.id : null, branchId: recipeEditorBranchId });
       if (res.ok) {
         overlay.remove();
         loadMenuAndRender();
@@ -9340,6 +9368,7 @@ const tg = window.Telegram && window.Telegram.WebApp;
               ${m.prices.map((p, idx) => {
                 const key = cartKeyFor(m.id, p.id);
                 const vQty = customerState.cart[key] || 0;
+                if (p.outOfStock) return `<div class="price-variant-row is-out"><span class="price-variant-label">${escapeHtml(variantLabel(p, idx))} — ${fmtNum(p.price)} so'm</span><span class="badge warning">Tugagan</span></div>`;
                 return `
                   <div class="price-variant-row">
                     <span class="price-variant-label">${escapeHtml(variantLabel(p, idx))} — ${fmtNum(p.price)} so'm</span>

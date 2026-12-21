@@ -1281,6 +1281,29 @@ function resolveMenuItemPriceOption(menuItem, priceId) {
   return { ok: true, price: found.price, label: found.label, priceId: found.id };
 }
 
+// Taom tahrirlanganda oyna narx variantining ID'sini yubormaydi: eski variantni nomi/narxi
+// (yoki tartibi) bo'yicha topib, ID va retseptini saqlab qolamiz.
+function keepPriceOptions(oldList, newList) {
+  const left = (Array.isArray(oldList) ? oldList : []).slice();
+  const sameSize = left.length === newList.length;
+  const label = p => String(p.label || '').trim().toLowerCase();
+  const rules = [
+    (o, n) => label(o) === label(n) && o.price === n.price,
+    (o, n) => label(o) !== '' && label(o) === label(n),
+    (o, n) => o.price === n.price,
+    (o, n, oi, ni) => sameSize && oi === ni
+  ];
+  const kept = new Array(newList.length).fill(null);
+  for (const rule of rules) {
+    newList.forEach((n, ni) => {
+      if (kept[ni]) return;
+      const oi = left.findIndex((o, i) => o && rule(o, n, i, ni));
+      if (oi !== -1) { kept[ni] = left[oi]; left[oi] = null; }
+    });
+  }
+  return newList.map((n, i) => kept[i] ? Object.assign({}, n, { id: kept[i].id }, kept[i].recipe ? { recipe: kept[i].recipe } : {}) : n);
+}
+
 // Admin panel'dan kelgan "bir nechta narx" ro'yxatini tekshiradi va tozalaydi.
 // Kutilayotgan format: [{ label, price, id? }, ...]
 function normalizeMenuItemPrices(rawPrices) {
@@ -1334,6 +1357,30 @@ function comboStockNeeds(owner, combo, comboQty) {
   return needs;
 }
 
+// Taom retsepti. Bir nechta narxli taomda har narxning o'z retsepti bo'lishi mumkin
+// (2 sasiskali va 4 sasiskali bir xil ayirilmasin); bo'lmasa — taomning umumiy retsepti.
+function itemRecipe(menuItem, priceId) {
+  if (!menuItem) return [];
+  const option = priceId && Array.isArray(menuItem.prices) ? menuItem.prices.find(p => p.id === priceId) : null;
+  if (option && Array.isArray(option.recipe) && option.recipe.length) return option.recipe;
+  return Array.isArray(menuItem.recipe) ? menuItem.recipe : [];
+}
+function hasOptionRecipes(menuItem) {
+  return !!menuItem && Array.isArray(menuItem.prices) && menuItem.prices.some(p => Array.isArray(p.recipe) && p.recipe.length);
+}
+function recipeOutOfStock(owner, recipe) {
+  return recipe.some(ing => {
+    const stockItem = (owner.stock || []).find(s => s.id === ing.stockId);
+    return !!stockItem && !stockItem.noQty && stockItem.qty < ing.qty;
+  });
+}
+// Menyu ro'yxatlari uchun: taom va har bir narx variantining "Tugagan" holati
+function withStockState(stockPool, m) {
+  const out = Object.assign({}, m, { outOfStock: menuItemOutOfStock(stockPool, m) });
+  if (hasOptionRecipes(m)) out.prices = m.prices.map(p => Object.assign({}, p, { outOfStock: recipeOutOfStock(stockPool, itemRecipe(m, p.id)) }));
+  return out;
+}
+
 function menuItemOutOfStock(owner, menuItem) {
   if (!menuItem) return false;
   if (menuItem.directStockId) {
@@ -1341,13 +1388,8 @@ function menuItemOutOfStock(owner, menuItem) {
     if (!stockItem) return false;
     return !stockItem.noQty && stockItem.qty < 1;
   }
-  const recipe = Array.isArray(menuItem.recipe) ? menuItem.recipe : [];
-  if (!recipe.length) return false;
-  return recipe.some(ing => {
-    const stockItem = (owner.stock || []).find(s => s.id === ing.stockId);
-    if (!stockItem) return false;
-    return !stockItem.noQty && stockItem.qty < ing.qty;
-  });
+  if (hasOptionRecipes(menuItem)) return menuItem.prices.every(p => recipeOutOfStock(owner, itemRecipe(menuItem, p.id)));
+  return recipeOutOfStock(owner, itemRecipe(menuItem));
 }
 
 function comboOutOfStock(owner, combo) {
@@ -2898,6 +2940,10 @@ async function sendRecipeMenuList(ctx, chatId) {
 }
 
 async function sendRecipeIngredientList(ctx, chatId, menuItem) {
+  if (hasOptionRecipes(menuItem)) {
+    await sendMessage(chatId, `<b>${escapeHtmlServer(menuItem.name)}</b> taomida har bir narxning o'z retsepti bor. Uni ilovada tahrirlang: Ombor → taom → Retsept.`, { inline_keyboard: skBackCancelRow() });
+    return;
+  }
   const pool = skPool(ctx);
   const stock = (pool ? (pool.stock || []) : []).slice().sort((a, b) => a.name.localeCompare(b.name, 'uz'));
   if (!stock.length) {
@@ -4558,13 +4604,13 @@ function aiDirTopItem(owner) {
 
 // --- Foyda marjasi, hafta kuni, combo foydasi va kassir cheki tahlili ---
 
-function menuItemUnitCost(owner, menuItem) {
+function menuItemUnitCost(owner, menuItem, priceId) {
   if (!menuItem) return null;
   if (menuItem.directStockId) {
     const stockItem = (owner.stock || []).find(s => s.id === menuItem.directStockId);
     return stockItem ? (stockItem.price || 0) : null;
   }
-  const recipe = Array.isArray(menuItem.recipe) ? menuItem.recipe : [];
+  const recipe = itemRecipe(menuItem, priceId);
   if (!recipe.length) return null;
   let cost = 0;
   for (const ing of recipe) {
@@ -4594,7 +4640,7 @@ function orderLineCost(owner, item) {
     return unitCost === null ? null : unitCost * item.qty;
   }
   const menuItem = (owner.menu || []).find(m => m.id === item.id);
-  const unitCost = menuItemUnitCost(owner, menuItem);
+  const unitCost = menuItemUnitCost(owner, menuItem, item.priceId);
   return unitCost === null ? null : unitCost * item.qty;
 }
 
@@ -5555,7 +5601,7 @@ authed('/api/menu-list', (payload, res, { userId }) => {
   if (!pool) return sendFail(res, 'Bunday filial topilmadi');
   const stockPool = resolveStockPool(ctx.owner, branchId) || ctx.owner;
 
-  const menuWithStock = (pool.menu || []).map(m => Object.assign({}, m, { outOfStock: menuItemOutOfStock(stockPool, m), prepMinutesAuto: prepMinutesFromName(m.name) }));
+  const menuWithStock = (pool.menu || []).map(m => Object.assign(withStockState(stockPool, m), { prepMinutesAuto: prepMinutesFromName(m.name) }));
   const meStaff = ctx.role === 'egasi' ? null : (ctx.owner.staff || []).find(s => String(s.id) === String(userId));
   return sendOk(res, {
     menu: menuWithStock, categories: sortedOwnerCategories(pool), role: ctx.role, branchId, branches: ctx.owner.branches || [],
@@ -5747,7 +5793,7 @@ authed('/api/menu-update', (payload, res, { userId }) => {
     const pricesResult = normalizeMenuItemPrices(prices);
     if (!pricesResult.ok) return sendFail(res, pricesResult.reason);
     if (pricesResult.list.length) {
-      item.prices = pricesResult.list;
+      item.prices = keepPriceOptions(item.prices, pricesResult.list);
       item.price = Math.min(...pricesResult.list.map(p => p.price));
     } else {
       item.prices = undefined;
@@ -5780,7 +5826,7 @@ authed('/api/menu-update', (payload, res, { userId }) => {
       item.directStockId = null;
     } else {
 
-      if (Array.isArray(item.recipe) && item.recipe.length) {
+      if ((Array.isArray(item.recipe) && item.recipe.length) || hasOptionRecipes(item)) {
         return sendFail(res, 'Bu taomda retsept bor — avval retseptni tozalang, keyin turi o\'zgartiring.');
       }
       const stockItem = findStockItem(stockPool, directTrim);
@@ -6447,7 +6493,7 @@ authed('/api/customer-menu-list', (payload, res, { user }) => {
   const stockPool = resolveStockPool(owner, branchId) || owner;
 
   const menu = (menuPool.menu || []).filter(m => m.available !== false)
-    .map(m => Object.assign({}, m, { outOfStock: menuItemOutOfStock(stockPool, m) }));
+    .map(m => withStockState(stockPool, m));
 
   const combos = (owner.combos || []).filter(c => c.available !== false).map(c => Object.assign({}, c, {
     price: c.priceMode === 'auto' ? comboAutoPrice(owner, c.itemIds) : c.price,
@@ -7122,7 +7168,7 @@ authed('/api/customer-order', async (payload, res, { user, userId }) => {
       }
       continue;
     }
-    const recipe = (menuItem && Array.isArray(menuItem.recipe)) ? menuItem.recipe : [];
+    const recipe = itemRecipe(menuItem, it.priceId);
     for (const ing of recipe) {
       const stockItem = findStockItem(stockPool, ing.stockId);
       if (!stockItem || !(ing.qty > 0)) continue;
@@ -7241,7 +7287,7 @@ function checkStockAvailability(owner, orderItems, menu) {
       needed.set(menuItem.directStockId, Math.round(((needed.get(menuItem.directStockId) || 0) + consumeQty) * 1000) / 1000);
       continue;
     }
-    const recipe = (menuItem && Array.isArray(menuItem.recipe)) ? menuItem.recipe : [];
+    const recipe = itemRecipe(menuItem, it.priceId);
     for (const ing of recipe) {
       const consumeQty = Math.round(ing.qty * it.qty * 1000) / 1000;
       needed.set(ing.stockId, Math.round(((needed.get(ing.stockId) || 0) + consumeQty) * 1000) / 1000);
@@ -7285,7 +7331,7 @@ function checkStockAvailabilityPooled(owner, orderItems, menu, stockPool) {
       neededPool.set(menuItem.directStockId, Math.round(((neededPool.get(menuItem.directStockId) || 0) + consumeQty) * 1000) / 1000);
       continue;
     }
-    const recipe = (menuItem && Array.isArray(menuItem.recipe)) ? menuItem.recipe : [];
+    const recipe = itemRecipe(menuItem, it.priceId);
     for (const ing of recipe) {
       const consumeQty = Math.round(ing.qty * it.qty * 1000) / 1000;
       neededPool.set(ing.stockId, Math.round(((neededPool.get(ing.stockId) || 0) + consumeQty) * 1000) / 1000);
@@ -7455,7 +7501,7 @@ authed('/api/create-order', async (payload, res, { user, userId }) => {
       }
       continue;
     }
-    const recipe = (menuItem && Array.isArray(menuItem.recipe)) ? menuItem.recipe : [];
+    const recipe = itemRecipe(menuItem, it.priceId);
     for (const ing of recipe) {
       const stockItem = findStockItem(stockPool, ing.stockId);
       if (!stockItem || !(ing.qty > 0)) continue;
@@ -7619,7 +7665,7 @@ authed('/api/edit-order', async (payload, res, { userId }) => {
         neededPool.set(menuItem.directStockId, Math.round(((neededPool.get(menuItem.directStockId) || 0) + it.qty) * 1000) / 1000);
         continue;
       }
-      const recipe = (menuItem && Array.isArray(menuItem.recipe)) ? menuItem.recipe : [];
+      const recipe = itemRecipe(menuItem, it.priceId);
       for (const ing of recipe) {
         const consumeQty = Math.round(ing.qty * it.qty * 1000) / 1000;
         neededPool.set(ing.stockId, Math.round(((neededPool.get(ing.stockId) || 0) + consumeQty) * 1000) / 1000);
@@ -7778,7 +7824,7 @@ function returnOrderStock(owner, order, userId) {
     const menuItem = (menuPool.menu || []).find(m => m.id === it.id);
     if (!menuItem) continue;
     if (menuItem.directStockId) { add(stockPool, local, menuItem.directStockId, it.qty); continue; }
-    for (const ing of (Array.isArray(menuItem.recipe) ? menuItem.recipe : [])) add(stockPool, local, ing.stockId, ing.qty * it.qty);
+    for (const ing of itemRecipe(menuItem, it.priceId)) add(stockPool, local, ing.stockId, ing.qty * it.qty);
   }
   let count = 0;
   for (const [pool, map] of [[owner, central], [stockPool, local]]) {
@@ -8577,7 +8623,7 @@ authed('/api/stock-remove', (payload, res, { userId }) => {
 
   if (!branchId) {
     (owner.menu || []).forEach(m => {
-      if (Array.isArray(m.recipe)) m.recipe = m.recipe.filter(r => r.stockId !== id);
+      [m, ...(m.prices || [])].forEach(x => { if (Array.isArray(x.recipe)) x.recipe = x.recipe.filter(r => r.stockId !== id); });
     });
   }
   saveOwners(owners);
@@ -8730,7 +8776,7 @@ authed('/api/stock-transfer', (payload, res, { userId }) => {
 });
 
 authed('/api/menu-set-recipe', (payload, res, { userId }) => {
-  const { menuId, recipe } = payload;
+  const { menuId, recipe, priceId } = payload;
 
   const owners = loadOwners();
   const ctx = resolveOwnerContext(owners, userId, { targetOwnerId: payload.targetOwnerId });
@@ -8760,7 +8806,13 @@ authed('/api/menu-set-recipe', (payload, res, { userId }) => {
     cleanRecipe.push({ stockId: r.stockId, qty: qtyNum });
   }
 
-  menuItem.recipe = cleanRecipe;
+  if (priceId) {
+    const option = (menuItem.prices || []).find(p => p.id === priceId);
+    if (!option) return sendFail(res, 'Bu narx varianti topilmadi. Sahifani yangilang.');
+    option.recipe = cleanRecipe;
+  } else {
+    menuItem.recipe = cleanRecipe;
+  }
   saveOwners(owners);
 
   return sendOk(res, { menuItem });
@@ -8816,7 +8868,8 @@ function openAuditIsFull(owner, pool, now) {
 // Bugun so'raladigan mahsulotlar
 function openAuditTodayItems(owner, pool) {
   if (!openAuditIsFull(owner, pool)) return openAuditItems(pool);
-  return (pool.stock || []).slice().sort((a, b) => a.name.localeCompare(b.name, 'uz'));
+  // noAudit — damlangan choy/kofe kabi sanab bo'lmaydigan narsa (faqat tannarx uchun)
+  return (pool.stock || []).filter(s => s.keyAudit || !s.noAudit).sort((a, b) => a.name.localeCompare(b.name, 'uz'));
 }
 
 const OPEN_AUDIT_CASHIER_REASON = 'Avval kassani ochish auditini topshiring.';
@@ -12711,58 +12764,208 @@ function addOneTimeDrinks() {
   }
 }
 
-// BIR MARTALIK: egasi yuborgan ro'yxat bo'yicha (2026-12) "To'rt sasiskali HOT-DOG"
-// mahsulotlari skladga va shu taom retseptiga qo'shiladi. Egasi so'rovi bilan qoldiq,
-// narx va retsept miqdorlari kiritilmaydi (sasiska soni ro'yxatda bor edi — 4 dona).
-// Skladda bor mahsulot takrorlanmaydi, taomning mavjud retseptiga tegilmaydi.
-const ONE_TIME_RECIPE_FLAG = path.join(DATA_DIR, 'seed-tort-sasiskali-2026-12.done');
-const ONE_TIME_RECIPE = [
-  { name: 'Bolchka', unit: 'dona', same: /^b[uo]l+[ao]?chka/ },
+// BIR MARTALIK (2026-12): egasi yuborgan 23 ta taom tarkibi skladga va retseptlarga
+// yoziladi. Egasi so'rovi bilan qoldiq, narx va sarf kiritilmaydi — faqat ro'yxatda
+// aniq yozilgan donalar (sasiska, kotlet, shashlik). Skladda bor mahsulot
+// takrorlanmaydi, mavjud retseptga tegilmaydi.
+const RECIPES_FLAG = path.join(DATA_DIR, 'seed-retseptlar-2026-12.done');
+const RECIPE_PRODUCTS = [
+  { name: 'Bolchka', unit: 'dona', same: /^(hot ?dog )?b[uo]l+[ao]?chka(si)?( hot ?dog)?$/ },
+  { name: 'Burger bolchka', unit: 'dona', same: /^(burger b[uo]l+[ao]?chka(si)?|b[uo]l+[ao]?chka burger)$/ },
   { name: 'Bodring', unit: 'kg', same: /^bodring$/ },
   { name: 'Pamidor', unit: 'kg', same: /^p[ao]midor$/ },
-  { name: 'Sasiska', unit: 'dona', qty: 4, same: /^s[ao]s[iy]ska$/ },
+  { name: 'Sasiska', unit: 'dona', same: /^s[ao]s[iy]ska$/ },
+  { name: 'Kotlet', unit: 'dona', same: /^k[ao]tlet$/ },
+  { name: 'Shashlik', unit: 'dona', same: /^shashlik$/ },
   { name: 'Chesnochni sous', unit: 'kg', same: /^ch[ei]sno[ck]\S*( sous?)?$/ },
   { name: 'Ketchup', unit: 'kg', same: /^k[ei]t?chup$/ },
   { name: 'Sirni sous', unit: 'kg', same: /^sirn\S*( sous?)$/ },
+  { name: 'Tamat sous', unit: 'kg', same: /^t[ao]mat(ni|niy|li)?( sous?)?$/ },
   { name: 'Salat', unit: 'kg', same: /^salat$/ },
-  { name: 'Tamat sous', unit: 'kg', same: /^t[ao]mat( sous?)?$/ },
+  { name: 'Aysberg', unit: 'kg', same: /^a[iy]sberg$/ },
+  { name: 'Sir kubik', unit: 'kg', same: /^sir kubik$/ },
+  { name: 'Chiz pishloq', unit: 'dona', same: /^(chiz|cheese|chedder|cheddar)( pishloq)?$/ },
+  { name: 'Indeyka', unit: 'kg', same: /^indeyka$/ },
+  { name: 'Qizil go\'sht', unit: 'kg', same: /^qizil gosht$/ },
+  { name: 'Qazi', unit: 'kg', same: /^qazi$/ },
+  { name: 'Bedana tuxum', unit: 'dona', same: /^bedana( tuxum\S*)?$/ },
+  { name: 'Chips', unit: 'dona', same: /^chips[iy]?$/ },
+  { name: 'Chili', unit: 'kg', same: /^chil+i$/ },
   { name: 'Padnos qog\'oz', unit: 'dona', same: /^p[ao]dnos qogoz$/ },
-  { name: 'Salfetka nabor', unit: 'dona', same: /^salfetka( nabor)?$/ },
-  { name: 'Chili', unit: 'kg', same: /^chil+i$/ }
+  { name: 'Salfetka nabor', unit: 'dona', same: /^salfetka( nabor)?$/ }
 ];
 
+// Har qatorda: tur, nomi, sotuv narxi (rasmda ko'rinmagan bo'lsa null), sasiska soni, tarkib
+const RECIPES = (() => {
+  const plain = n => ({ Bolchka: 0, Bodring: 0, Pamidor: 0, Sasiska: n, 'Chesnochni sous': 0, Ketchup: 0, 'Sirni sous': 0, Salat: 0, 'Tamat sous': 0, 'Padnos qog\'oz': 0, 'Salfetka nabor': 0, Chili: 0 });
+  const qazili = n => ({ Bolchka: 0, Sasiska: n, 'Chesnochni sous': 0, Ketchup: 0, 'Sirni sous': 0, 'Sir kubik': 0, Indeyka: 0, 'Qizil go\'sht': 0, Qazi: 0, 'Bedana tuxum': 0, 'Padnos qog\'oz': 0, 'Salfetka nabor': 0, Chili: 0 });
+  const qarsildoq = n => ({ Bolchka: 0, Bodring: 0, Pamidor: 0, Sasiska: n, Ketchup: 0, 'Chesnochni sous': 0, 'Sirni sous': 0, Chips: 0, Chili: 0, 'Padnos qog\'oz': 0, 'Salfetka nabor': 0 });
+  const burger = (n, chiz) => ({ 'Burger bolchka': 0, 'Chesnochni sous': 0, Bodring: 0, Pamidor: 0, Kotlet: n, ...(chiz ? { 'Chiz pishloq': 0 } : {}), 'Tamat sous': 0, Chili: 0, 'Salfetka nabor': 0, 'Padnos qog\'oz': 0 });
+  const assorti = extra => ({ Bolchka: 0, Bodring: 0, Pamidor: 0, Ketchup: 0, 'Chesnochni sous': 0, ...extra, Indeyka: 0, 'Qizil go\'sht': 0, Aysberg: 0, 'Tamat sous': 0, Chili: 0, 'Salfetka nabor': 0 });
+  return [
+    ['salat', 'Salatli HOT-DOG', 13000, 1, plain(1)],
+    ['salat', 'Ikki sasiskali HOT-DOG', 17000, 2, plain(2)],
+    ['salat', 'Uch sasiskali HOT-DOG', 21000, 3, plain(3)],
+    ['salat', 'To\'rt sasiskali HOT-DOG', 25000, 4, plain(4)],
+    ['qazili', 'Qazili (1 sasiska)', 22000, 1, qazili(1)],
+    ['qazili', 'Qazili (2 sasiska)', 27000, 2, qazili(2)],
+    ['qazili', 'Qazili (3 sasiska)', null, 3, qazili(3)],
+    ['qazili', 'Qazili (4 sasiska)', 37000, 4, qazili(4)],
+    ['gamburger', 'Gamburger', 22000, null, burger(1, false)],
+    ['cheeseburger', 'Cheeseburger', 25000, null, burger(1, true)],
+    ['double', 'Double cheeseburger', 35000, null, burger(2, true)],
+    ['qarsildoq', 'Qarsildoq (2 sasiska)', 25000, 2, qarsildoq(2)],
+    ['qarsildoq', 'Qarsildoq (3 sasiska)', 30000, 3, qarsildoq(3)],
+    ['qarsildoq', 'Qarsildoq (4 sasiska)', 35000, 4, qarsildoq(4)],
+    ['shashlik', 'Shashlik assorti', 27000, null, assorti({ Shashlik: 2 })],
+    ['shashlik', 'Shashlik assorti', 35000, null, assorti({ Shashlik: 2, Sasiska: 1 })],
+    ['shashlik', 'Shashlik assorti', 38000, null, assorti({ Shashlik: 1, Kotlet: 1, Sasiska: 1 })],
+    ['assorti', 'Assorti', 28000, null, assorti({ Kotlet: 1 })],
+    ['assorti', 'Assorti', 33000, null, assorti({ 'Sirni sous': 0, Kotlet: 1, Sasiska: 1 })],
+    ['assorti', 'Assorti (2 kotlet)', 40000, null, assorti({ 'Sirni sous': 0, Kotlet: 2, Sasiska: 1 })],
+    ['assorti', 'Assorti (2 kotlet, 2 sasiska)', 43000, null, assorti({ Kotlet: 2, Sasiska: 2 })],
+    // Rasmda indeyka va qizil go'sht "4 dona" (bo'lak) deyilgan, skladda esa kg — soni yozilmaydi
+    ['monster', 'Megamonster', 45000, null, assorti({ Shashlik: 2, Kotlet: 1, Sasiska: 1 })],
+    ['monster', 'Megamonster', 55000, null, assorti({ Shashlik: 2, Kotlet: 2, Sasiska: 2 })]
+  ].map(([family, title, price, sausages, items]) => ({ family, title, price, sausages, items }));
+})();
+
+const CYR = { а: 'a', б: 'b', в: 'v', г: 'g', д: 'd', е: 'e', ё: 'yo', ж: 'j', з: 'z', и: 'i', й: 'y', к: 'k', л: 'l', м: 'm', н: 'n', о: 'o', п: 'p', р: 'r', с: 's', т: 't', у: 'u', ф: 'f', х: 'x', ц: 'ts', ч: 'ch', ш: 'sh', щ: 'sh', ъ: '', ы: 'i', ь: '', э: 'e', ю: 'yu', я: 'ya', ў: 'o', қ: 'q', ғ: 'g', ҳ: 'h' };
 function plainName(s) {
-  return String(s || '').toLowerCase().replace(/['‘’ʻʼ`´]/g, '').replace(/\s+/g, ' ').trim();
+  return String(s || '').toLowerCase().replace(/[а-яёўқғҳ]/g, c => CYR[c]).replace(/['‘’ʻʼ`´]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
 }
 
-// Menyudan shu taomni topish: nomida "to'rt"/"4" va sasiska/hot-dog. Aniq bittasi
-// topilmasa null — boshqa taomga adashib yozib qo'ymaslik uchun.
-function findFourSausageDish(menu) {
-  let found = (menu || []).filter(m => {
-    const n = plainName(m.name);
-    return !m.directStockId && /(^|[^0-9])4([^0-9]|$)|tort|turt|тўрт|турт|четыр/.test(n) &&
-      /s[ao]s[iy]s|сосис|сасис|[hx]ot[ -]?dog|хот[ -]?дог/.test(n);
-  });
-  if (found.length > 1) found = found.filter(m => Number(m.price) === 25000);
-  return found.length === 1 ? found[0] : null;
+// Taom nomidan turini aniqlaydi. Tanilmagan so'z qolsa ("Monster", "Sezar", "lavash")
+// null — boshqa taomga adashib yozilmasin.
+const RECIPE_FAMILIES = [
+  ['monster', /^(mega|megamonstr|(mega)?monster)$/], ['qazili', /^q[ao]zi(li)?$/], ['qarsildoq', /^qars[iy]ldoq(li)?$/],
+  ['shashlik', /^shashlik(li)?$/], ['assorti', /^ass?orti$/],
+  ['double', /^(double|dabl|dubl|dvoynoy)$/], ['cheeseburger', /^(cheeseburger|chizburger|chisburger|cheese|chiz)$/],
+  ['gamburger', /^[gh]amburger$/], ['salat', /^salat(li)?$/]
+];
+const RECIPE_FILLER = /^(hot|xot|dog|hotdog|xotdog|burger|s[ao]s[iy]ska(li)?|kotlet(li)?|ta|dona|x|talik|bilan|va|bir|ikki|uch|tort|turt|oddiy|klassik|standart|kichik|orta|ortacha|katta|\d{1,2}|\d+ ?(gr?|sm)|gr?|sm)$/;
+const SAUSAGE_WORDS = { bir: 1, ikki: 2, uch: 3, tort: 4, turt: 4 };
+function dishFamily(text) {
+  const found = new Set();
+  for (const w of plainName(text).split(' ')) {
+    const f = RECIPE_FAMILIES.find(([, re]) => re.test(w));
+    if (f) found.add(f[0]);
+    else if (!RECIPE_FILLER.test(w)) return null;
+  }
+  if (found.has('double')) return found.has('gamburger') || found.size > 2 ? null : 'double';
+  if (found.has('shashlik')) return found.size === 1 || (found.size === 2 && found.has('assorti')) ? 'shashlik' : null;
+  if (found.size > 1) return null;
+  if (found.size === 1) return Array.from(found)[0];
+  return /[hx]ot ?dog|s[ao]s[iy]ska/.test(plainName(text)) ? 'salat' : null;
+}
+function dishSausages(text) {
+  const t = plainName(text);
+  const m = /(?:^| )(?:([1-4])|(bir|ikki|uch|tort|turt))(?= |$|x|ta)/.exec(t);
+  return m ? (m[1] ? Number(m[1]) : SAUSAGE_WORDS[m[2]]) : null;
 }
 
-function addOneTimeRecipe() {
-  if (fs.existsSync(ONE_TIME_RECIPE_FLAG)) return;
+// Retsept -> menyudagi joy ({ dish, option }). Avval narx bo'yicha, bo'lmasa sasiska
+// soni bo'yicha; faqat bittasi mos kelsa yoziladi.
+function matchRecipesToMenu(menu) {
+  const slots = [];
+  for (const dish of (menu || [])) {
+    if (dish.directStockId) continue;
+    const options = Array.isArray(dish.prices) && dish.prices.length ? dish.prices : [null];
+    for (const option of options) {
+      const text = option ? `${dish.name} ${option.label || ''}` : dish.name;
+      const family = dishFamily(text);
+      if (family) slots.push({ dish, option, family, price: Number(option ? option.price : dish.price), sausages: dishSausages(text) });
+    }
+  }
+  const result = new Map(), used = new Set();
+  const take = (r, list) => { if (list.length === 1) { result.set(r, list[0]); used.add(list[0]); } };
+  const free = f => slots.filter(s => s.family === f && !used.has(s));
+  for (const r of RECIPES) {
+    if (r.price === null) continue;
+    let c = free(r.family).filter(s => s.price === r.price);
+    if (c.length > 1 && r.sausages) c = c.filter(s => s.sausages === r.sausages);
+    take(r, c);
+  }
+  for (const r of RECIPES) {
+    if (result.has(r)) continue;
+    const c = free(r.family);
+    if (r.sausages) take(r, c.filter(s => s.sausages === r.sausages));
+    else if (RECIPES.filter(x => x.family === r.family).length === 1) take(r, c);
+  }
+  // Narxi rasmda ko'rinmagan taom: turidagi qolgan hammasi topilib, bitta joy qolsa — o'sha
+  for (const r of RECIPES) {
+    if (result.has(r) || r.price !== null) continue;
+    if (RECIPES.every(x => x === r || x.family !== r.family || result.has(x))) take(r, free(r.family));
+  }
+  return result;
+}
+
+// Ichimliklarning kelish narxi (egasi yuborgan ro'yxat). Tannarx skladdagi mahsulot
+// narxidan olinadi, shuning uchun har ichimlikka bitta "dona" mahsulot ulanadi.
+const GAZLI = /\b(coca|cola|kola|fanta|sprite|sprayt|pepsi)\b/;
+const isWords = (t, need, allowed) => need.every(re => re.test(t)) && t.split(' ').every(w => allowed.test(w));
+const DRINK_COSTS = [
+  { title: 'Butulka', cost: 3000, price: 5000, is: (t, v) => /\b(butulka|butilka|shisha)\b/.test(t) && !/suv|water/.test(t) || (GAZLI.test(t) && v > 0 && v < 0.4) },
+  { title: '0.5 L', cost: 5859, price: 8000, is: (t, v) => GAZLI.test(t) && v === 0.5 },
+  { title: '1 L', cost: 10039, price: 14000, is: (t, v) => GAZLI.test(t) && v === 1 },
+  { title: '1.5 L', cost: 13384, price: 17000, is: (t, v) => GAZLI.test(t) && v === 1.5 },
+  { title: 'Kofe', noAudit: true, cost: 1700, price: 8000, is: t => isWords(t, [/\b(kofe|coffee)\b/], /^(kofe|coffee|qora|stakan(da)?|\d+|ml|gr?)$/) },
+  { title: 'Choy choynakda', noAudit: true, cost: 1000, price: 5000, is: t => isWords(t, [/\bchoy\b/, /\bchoynak/], /^(choy|choynak(da|li)?|qora|kok|katta)$/) },
+  { title: 'Limon choy choynakda', noAudit: true, cost: 3000, price: 10000, is: t => isWords(t, [/\blimon/, /\bchoy\b/, /\bchoynak/], /^(limon(li)?|choy|choynak(da|li)?|qora|kok|katta)$/) }
+];
+function drinkVolume(text) {
+  const t = String(text).toLowerCase().replace(/,/g, '.');
+  const ml = /(\d{3,4})\s*(ml|мл)/.exec(t);
+  if (ml) return Number(ml[1]) / 1000;
+  const m = /(?:^|[^\d.])(\d(?:\.\d+)?)(?![\d.])/.exec(t);
+  return m ? Number(m[1]) : null;
+}
+function applyDrinkCosts(pool) {
+  const wrote = [], differs = [], seen = new Set();
+  for (const dish of (pool.menu || [])) {
+    for (const option of (Array.isArray(dish.prices) && dish.prices.length ? dish.prices : [null])) {
+      const name = option && option.label ? `${dish.name} ${option.label}` : dish.name;
+      const text = plainName(name);
+      const d = DRINK_COSTS.find(x => x.is(text, drinkVolume(name)));
+      if (!d) continue;
+      seen.add(d);
+      const price = Number(option ? option.price : dish.price);
+      if (price !== d.price) { differs.push(`${name}: menyuda ${fmtNum(price)}, ro'yxatda ${fmtNum(d.price)}`); continue; }
+      const holder = option || dish;
+      const own = [holder.recipe, dish.recipe].find(r => Array.isArray(r) && r.length);
+      const linkedId = dish.directStockId || (own && own.length === 1 && own[0].stockId);
+      if (own && !linkedId) { differs.push(`${name}: o'z retsepti bor, tegilmadi`); continue; }
+      let item = pool.stock.find(s => linkedId ? s.id === linkedId : plainName(s.name) === text);
+      if (item && item.price > 0 && item.price !== d.cost) { differs.push(`${name}: skladda kelish narxi ${fmtNum(item.price)}, tegilmadi`); continue; }
+      if (!item) {
+        item = {
+          id: crypto.randomBytes(4).toString('hex'), name, qty: 0, unit: 'dona', price: d.cost, minQty: null,
+          noQty: true, ...(d.noAudit ? { noAudit: true } : {}), lowStockAlertSent: false, addedAt: new Date().toISOString()
+        };
+        pool.stock.push(item);
+      }
+      item.price = d.cost;
+      if (!dish.directStockId && !own) holder.recipe = [{ stockId: item.id, qty: item.noQty && item.unit === 'dona' ? 1 : 0 }];
+      wrote.push(`${name}: kelish ${fmtNum(d.cost)}, sotuv ${fmtNum(price)}`);
+    }
+  }
+  return { wrote, differs, missing: DRINK_COSTS.filter(d => !seen.has(d)).map(d => `${d.title} — ${fmtNum(d.price)}`) };
+}
+
+function seedOwnerRecipes() {
+  if (fs.existsSync(RECIPES_FLAG)) return;
   const owners = loadOwners();
   const targets = owners.filter(o => /toshkent\s*hot[\s-]*dog/i.test((o.profile && o.profile.name) || ''));
   if (!targets.length) { console.log('[retsept] "Toshkent Hotdog" egasi topilmadi — hech narsa qo\'shilmadi'); return; }
-  const reports = [];
+  const messages = [];
   for (const owner of targets) {
-    const lines = [];
-    const pools = [owner, ...(owner.branches || []).filter(b => Array.isArray(b.menu))];
-    for (const pool of pools) {
+    for (const pool of [owner, ...(owner.branches || []).filter(b => Array.isArray(b.menu))]) {
       if (!pool.stock) pool.stock = [];
       let added = 0;
-      const recipe = ONE_TIME_RECIPE.map(p => {
-        const exact = pool.stock.find(s => plainName(s.name) === plainName(p.name));
+      const byName = {};
+      for (const p of RECIPE_PRODUCTS) {
         const alike = pool.stock.filter(s => p.same.test(plainName(s.name)));
-        let item = exact || (alike.length === 1 ? alike[0] : null);
+        let item = pool.stock.find(s => plainName(s.name) === plainName(p.name)) || (alike.length === 1 ? alike[0] : null);
         if (!item) {
           item = {
             id: crypto.randomBytes(4).toString('hex'), name: p.name, qty: 0, unit: p.unit, price: null, minQty: null,
@@ -12773,24 +12976,38 @@ function addOneTimeRecipe() {
         }
         // Qoldig'i yuritilayotgan mahsulotga son yozilmaydi: aks holda taom kutilmaganda
         // "Tugagan" bo'lib qolishi mumkin. Egasi o'zi yozadi.
-        return { stockId: item.id, qty: (p.qty && item.noQty && item.unit === p.unit) ? p.qty : 0 };
-      });
-      const dish = findFourSausageDish(pool.menu);
+        byName[p.name] = { id: item.id, canCount: !!item.noQty && item.unit === p.unit };
+      }
+      const known = new Set(pool.stock.map(s => s.id));
+      const has = list => Array.isArray(list) && list.some(r => known.has(r.stockId));
+      const matched = matchRecipesToMenu(pool.menu);
+      const wrote = [], kept = [], missing = [];
+      for (const r of RECIPES) {
+        const slot = matched.get(r);
+        const title = `${r.title}${r.price ? ` — ${fmtNum(r.price)}` : ''}`;
+        if (!slot) { missing.push(title); continue; }
+        const { dish, option } = slot;
+        if (has(dish.recipe) || (option && has(option.recipe))) { kept.push(title); continue; }
+        (option || dish).recipe = Object.entries(r.items).map(([name, n]) => ({ stockId: byName[name].id, qty: byName[name].canCount ? n : 0 }));
+        wrote.push(`${dish.name}${option && option.label ? ` (${option.label})` : ''}${r.price ? ` — ${fmtNum(r.price)}` : ''}`);
+      }
+      const drinks = applyDrinkCosts(pool);
       const place = pool === owner ? (owner.centralBranchName || 'Markaziy') : pool.name;
-      let note;
-      if (!dish) note = 'taom menyuda topilmadi, retsept yozilmadi';
-      else if (Array.isArray(dish.recipe) && dish.recipe.length) note = `"${dish.name}" retsepti oldindan bor, tegilmadi`;
-      else { dish.recipe = recipe; note = `"${dish.name}" retseptiga yozildi`; }
-      lines.push(`• ${escapeHtmlServer(place)}: skladga ${added} ta yangi mahsulot, ${escapeHtmlServer(note)}`);
-      console.log(`[retsept] owner=${owner.id} ${place}: +${added}, ${note}`);
+      console.log(`[retsept] owner=${owner.id} ${place}: mahsulot +${added}, yozildi ${wrote.length}, oldindan bor ${kept.length}, topilmadi ${missing.length}; ichimlik ${drinks.wrote.length}/${drinks.differs.length}/${drinks.missing.length}`);
+      const block = (title, list) => list.length ? `\n\n${title}\n${list.map(x => `• ${escapeHtmlServer(x)}`).join('\n')}` : '';
+      messages.push([owner.id, `📦 <b>Retseptlar: ${escapeHtmlServer(place)}</b>\nSkladga yangi mahsulot: ${added} ta` +
+        block(`✅ <b>Retsepti yozildi (${wrote.length} ta):</b>`, wrote) +
+        block(`☑️ <b>Retsepti oldindan bor, tegilmadi (${kept.length} ta):</b>`, kept) +
+        block(`❌ <b>Menyuda topilmadi (${missing.length} ta):</b>`, missing) +
+        '\n\nTaom mahsulotlarining qoldig\'i, narxi va sarfi kiritilmagan. Ombor bo\'limida to\'ldirishingiz mumkin.' +
+        block('🥤 <b>Ichimlik kelish narxi yozildi:</b>', drinks.wrote) +
+        block('⚠️ <b>Ichimlik: farq bor, yozilmadi:</b>', drinks.differs) +
+        block('❌ <b>Ichimlik menyuda topilmadi:</b>', drinks.missing)]);
     }
-    reports.push({ owner, lines });
   }
   saveOwners(owners);
-  fs.writeFileSync(ONE_TIME_RECIPE_FLAG, new Date().toISOString());
-  for (const { owner, lines } of reports) {
-    sendMessage(owner.id, `📦 <b>To'rt sasiskali HOT-DOG mahsulotlari</b>\n\n${lines.join('\n')}\n\nMiqdor va narxlar kiritilmagan. Ombor bo'limida to'ldirishingiz mumkin.`).catch(() => {});
-  }
+  fs.writeFileSync(RECIPES_FLAG, new Date().toISOString());
+  messages.forEach(([id, text]) => sendMessage(id, text).catch(() => {}));
 }
 
 // Miqdor ixtiyoriy bo'lgan, lekin noQty belgisi hali yo'q versiyada (2026-12-21)
@@ -12842,7 +13059,7 @@ server.listen(PORT, async () => {
 
   rotateWeakOwnerPasswords().catch(e => console.error('Standart parollarni almashtirishda xatolik:', e.message));
   try { markLegacyNoQtyItems(); } catch (e) { console.error('[sklad] belgilash xatosi:', e.message); }
-  try { addOneTimeRecipe(); } catch (e) { console.error('[retsept] xatolik:', e.message); }
+  try { seedOwnerRecipes(); } catch (e) { console.error('[retsept] xatolik:', e.message); }
   try { addOneTimeDrinks(); } catch (e) { console.error('[ichimliklar] xatolik:', e.message); }
 
   try {
