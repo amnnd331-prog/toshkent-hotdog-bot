@@ -1184,7 +1184,14 @@ function addStockMovement(pool, entry) {
   if (pool.stockMovements.length > 500) pool.stockMovements.length = 500;
 }
 
+// item.noQty === true — mahsulot miqdorsiz yaratilgan, qoldig'i hali hech qachon
+// kiritilmagan: sotuvni to'xtatmaydi, qoldig'i 0 da turadi, ogohlantirish bermaydi.
+// Miqdor bir marta kiritilgach (forma, bot, audit, o'tkazma) belgi olinadi va keyin
+// qoldiq 0 bo'lsa sotuv odatdagidek to'xtaydi.
+function markQtyEntered(item) { item.noQty = false; }
+
 function checkLowStockAlert(owner, item, excludeUserId, branchId) {
+  if (item.noQty) return;
   if (item.minQty === null || item.minQty === undefined) return;
   if (item.qty <= item.minQty) {
     if (!item.lowStockAlertSent) {
@@ -1320,14 +1327,14 @@ function menuItemOutOfStock(owner, menuItem) {
   if (menuItem.directStockId) {
     const stockItem = (owner.stock || []).find(s => s.id === menuItem.directStockId);
     if (!stockItem) return false;
-    return stockItem.qty < 1;
+    return !stockItem.noQty && stockItem.qty < 1;
   }
   const recipe = Array.isArray(menuItem.recipe) ? menuItem.recipe : [];
   if (!recipe.length) return false;
   return recipe.some(ing => {
     const stockItem = (owner.stock || []).find(s => s.id === ing.stockId);
     if (!stockItem) return false;
-    return stockItem.qty < ing.qty;
+    return !stockItem.noQty && stockItem.qty < ing.qty;
   });
 }
 
@@ -1337,7 +1344,7 @@ function comboOutOfStock(owner, combo) {
   return needs.some(need => {
     const stockItem = (owner.stock || []).find(s => s.id === need.stockId);
     if (!stockItem) return false;
-    return stockItem.qty < need.qty;
+    return !stockItem.noQty && stockItem.qty < need.qty;
   });
 }
 
@@ -2935,7 +2942,7 @@ async function finalizeAudit(userId, chatId) {
   for (const e of state.entries) {
     const stockItem = findStockItem(pool, e.stockId);
     if (!stockItem) continue;
-    const systemQty = stockItem.qty;
+    const systemQty = stockItem.noQty ? e.actualQty : stockItem.qty; // birinchi sanoq — farq emas
     const diff = Math.round((e.actualQty - systemQty) * 1000) / 1000;
     auditEntries.push({ stockId: stockItem.id, name: stockItem.name, unit: stockItem.unit, systemQty, actualQty: e.actualQty, diff });
     if (diff !== 0) {
@@ -2947,6 +2954,7 @@ async function finalizeAudit(userId, chatId) {
       });
     }
     stockItem.qty = e.actualQty;
+    markQtyEntered(stockItem);
     checkLowStockAlert(ctx.owner, stockItem, userId, state.branchId);
   }
 
@@ -3017,6 +3025,7 @@ async function handleSkTextInput(from, chatId, text) {
     if (!item) { skClearState(userId); await sendMessage(chatId, "Mahsulot topilmadi."); return true; }
 
     item.qty = Math.round((item.qty + qtyNum) * 1000) / 1000;
+    markQtyEntered(item);
     addStockMovement(pool, { stockId: item.id, stockName: item.name, type: 'kirim', qty: qtyNum, unit: item.unit, note: "Bot orqali kiritildi", userId });
     checkLowStockAlert(ctx.owner, item, userId, ctx.role === 'egasi' ? null : ctx.branchId);
     logStaffAction(ctx.owner, { userId, role: ctx.role, action: 'sklad_kirim', note: `${item.name}: +${qtyNum} ${item.unit} (bot)` });
@@ -3086,6 +3095,7 @@ async function handleSkTextInput(from, chatId, text) {
     let item = pool.stock.find(s => s.name.toLowerCase() === state.name.toLowerCase() && s.unit === state.unit);
     if (item) {
       item.qty = Math.round((item.qty + state.qty) * 1000) / 1000;
+      markQtyEntered(item);
       item.price = priceNum;
     } else {
       item = {
@@ -4511,6 +4521,7 @@ function aiDirStockRunway(owner) {
       usageById.set(m.stockId, (usageById.get(m.stockId) || 0) + m.qty);
     }
     for (const item of (pool.stock || [])) {
+      if (item.noQty) continue;
       const used7d = usageById.get(item.id) || 0;
       if (used7d <= 0) continue;
       const avgDaily = used7d / 7;
@@ -7219,7 +7230,7 @@ function checkStockAvailability(owner, orderItems, menu) {
   for (const [stockId, requiredQty] of needed) {
     const stockItem = findStockItem(owner, stockId);
     if (!stockItem) continue;
-    if (stockItem.qty < requiredQty) {
+    if (!stockItem.noQty && stockItem.qty < requiredQty) {
       return {
         ok: false,
         reason: `Omborda "${stockItem.name}" yetarli emas (kerak: ${requiredQty} ${stockItem.unit}, mavjud: ${stockItem.qty} ${stockItem.unit}).`,
@@ -7263,7 +7274,7 @@ function checkStockAvailabilityPooled(owner, orderItems, menu, stockPool) {
   for (const [stockId, requiredQty] of neededCombo) {
     const stockItem = findStockItem(owner, stockId);
     if (!stockItem) continue;
-    if (stockItem.qty < requiredQty) {
+    if (!stockItem.noQty && stockItem.qty < requiredQty) {
       return {
         ok: false,
         reason: `Omborda "${stockItem.name}" yetarli emas (kerak: ${requiredQty} ${stockItem.unit}, mavjud: ${stockItem.qty} ${stockItem.unit}).`,
@@ -7274,7 +7285,7 @@ function checkStockAvailabilityPooled(owner, orderItems, menu, stockPool) {
   for (const [stockId, requiredQty] of neededPool) {
     const stockItem = findStockItem(stockPool, stockId);
     if (!stockItem) continue;
-    if (stockItem.qty < requiredQty) {
+    if (!stockItem.noQty && stockItem.qty < requiredQty) {
       return {
         ok: false,
         reason: `Omborda "${stockItem.name}" yetarli emas (kerak: ${requiredQty} ${stockItem.unit}, mavjud: ${stockItem.qty} ${stockItem.unit}).`,
@@ -7618,7 +7629,7 @@ authed('/api/edit-order', async (payload, res, { userId }) => {
     if (delta <= 0) continue;
     const stockItem = findStockItem(ctx.owner, stockId);
     if (!stockItem) continue;
-    if (stockItem.qty < delta) {
+    if (!stockItem.noQty && stockItem.qty < delta) {
       return sendFail(res, `Omborda "${stockItem.name}" yetarli emas (kerak: ${delta} ${stockItem.unit}, mavjud: ${stockItem.qty} ${stockItem.unit}).`);
     }
   }
@@ -7626,7 +7637,7 @@ authed('/api/edit-order', async (payload, res, { userId }) => {
     if (delta <= 0) continue;
     const stockItem = findStockItem(stockPool, stockId);
     if (!stockItem) continue;
-    if (stockItem.qty < delta) {
+    if (!stockItem.noQty && stockItem.qty < delta) {
       return sendFail(res, `Omborda "${stockItem.name}" yetarli emas (kerak: ${delta} ${stockItem.unit}, mavjud: ${stockItem.qty} ${stockItem.unit}).`);
     }
   }
@@ -7634,7 +7645,7 @@ authed('/api/edit-order', async (payload, res, { userId }) => {
   for (const [stockId, delta] of comboDeltas) {
     const stockItem = findStockItem(ctx.owner, stockId);
     if (!stockItem) continue;
-    stockItem.qty = Math.max(0, Math.round((stockItem.qty - delta) * 1000) / 1000);
+    if (!stockItem.noQty) stockItem.qty = Math.max(0, Math.round((stockItem.qty - delta) * 1000) / 1000);
     addStockMovement(ctx.owner, {
       stockId: stockItem.id, stockName: stockItem.name, type: delta > 0 ? 'chiqim' : 'kirim',
       qty: Math.abs(delta), unit: stockItem.unit,
@@ -7646,7 +7657,7 @@ authed('/api/edit-order', async (payload, res, { userId }) => {
   for (const [stockId, delta] of poolDeltas) {
     const stockItem = findStockItem(stockPool, stockId);
     if (!stockItem) continue;
-    stockItem.qty = Math.max(0, Math.round((stockItem.qty - delta) * 1000) / 1000);
+    if (!stockItem.noQty) stockItem.qty = Math.max(0, Math.round((stockItem.qty - delta) * 1000) / 1000);
     addStockMovement(stockPool, {
       stockId: stockItem.id, stockName: stockItem.name, type: delta > 0 ? 'chiqim' : 'kirim',
       qty: Math.abs(delta), unit: stockItem.unit,
@@ -7753,7 +7764,7 @@ function returnOrderStock(owner, order, userId) {
     for (const [stockId, qty] of map) {
       const stockItem = findStockItem(pool, stockId);
       if (!stockItem) continue;
-      stockItem.qty = Math.round((stockItem.qty + qty) * 1000) / 1000;
+      if (!stockItem.noQty) stockItem.qty = Math.round((stockItem.qty + qty) * 1000) / 1000;
       addStockMovement(pool, {
         stockId: stockItem.id, stockName: stockItem.name, type: 'kirim', qty, unit: stockItem.unit,
         note: `Otkaz qilingan buyurtma #${order.orderNumber || order.id} — skladga qaytarildi`, userId
@@ -8346,7 +8357,7 @@ authed('/api/reject-delivery-order', (payload, res, { userId }) => {
       if (returnQty <= 0) continue;
       const stockItem = findStockItem(ctx.owner, orderItem.directStockId);
       if (!stockItem) continue;
-      stockItem.qty = Math.round((stockItem.qty + returnQty) * 1000) / 1000;
+      if (!stockItem.noQty) stockItem.qty = Math.round((stockItem.qty + returnQty) * 1000) / 1000;
       addStockMovement(ctx.owner, {
         stockId: stockItem.id, stockName: stockItem.name, type: 'kirim',
         qty: returnQty, unit: stockItem.unit,
@@ -8446,9 +8457,11 @@ authed('/api/stock-add', (payload, res, { userId }) => {
   if (!pool) return sendFail(res, 'Bunday filial topilmadi');
 
   const nameTrim = String(name || '').trim();
-  // Miqdor ixtiyoriy: bo'sh bo'lsa mahsulot 0 qoldiq bilan yaratiladi (mavjud bo'lsa
-  // faqat narx/chegara yangilanadi), kirim harakati va xarajat yozilmaydi.
-  const qtyNum = (qty === undefined || qty === null || String(qty).trim() === '') ? 0 : Number(qty);
+  // Miqdor ixtiyoriy: bo'sh bo'lsa mahsulot "miqdori kiritilmagan" (noQty) bo'lib
+  // yaratiladi (mavjud bo'lsa faqat narx/chegara yangilanadi), kirim harakati va
+  // xarajat yozilmaydi.
+  const hasQty = !(qty === undefined || qty === null || String(qty).trim() === '');
+  const qtyNum = hasQty ? Number(qty) : 0;
   if (!nameTrim) return sendFail(res, 'Mahsulot nomini kiriting.');
   if (!Object.prototype.hasOwnProperty.call(STOCK_UNITS, unit)) {
     return sendFail(res, 'Birlikni tanlang (kg, g, l, ml, dona).');
@@ -8475,6 +8488,7 @@ authed('/api/stock-add', (payload, res, { userId }) => {
 
   if (item) {
     item.qty = Math.round((item.qty + qtyNum) * 1000) / 1000;
+    if (hasQty) markQtyEntered(item);
     if (priceNum) item.price = priceNum;
     if (minQtyNum !== null) item.minQty = minQtyNum;
   } else {
@@ -8485,6 +8499,7 @@ authed('/api/stock-add', (payload, res, { userId }) => {
       unit,
       price: priceNum,
       minQty: minQtyNum,
+      noQty: !hasQty,
       lowStockAlertSent: false,
       addedAt: new Date().toISOString()
     };
@@ -8494,7 +8509,7 @@ authed('/api/stock-add', (payload, res, { userId }) => {
   if (qtyNum === 0) {
     logStaffAction(ctx.owner, { userId, role: ctx.role, action: 'sklad_kirim', note: `${item.name}: miqdorsiz kiritildi` });
     saveOwners(owners);
-    return sendOk(res, { item, noQty: true });
+    return sendOk(res, { item, noQty: !hasQty });
   }
 
   addStockMovement(pool, {
@@ -8665,6 +8680,7 @@ authed('/api/stock-transfer', (payload, res, { userId }) => {
   let branchItem = branch.stock.find(s => s.name.toLowerCase() === centralItem.name.toLowerCase() && s.unit === centralItem.unit);
   if (branchItem) {
     branchItem.qty = Math.round((branchItem.qty + qtyNum) * 1000) / 1000;
+    markQtyEntered(branchItem);
   } else {
     branchItem = {
       id: crypto.randomBytes(4).toString('hex'),
@@ -8751,7 +8767,7 @@ authed('/api/audit-submit', (payload, res, { userId }) => {
     if (!Number.isFinite(actualNum) || actualNum < 0) {
       return sendFail(res, `${stockItem.name} uchun haqiqiy qoldiqni to\'g\'ri kiriting.`);
     }
-    const systemQty = stockItem.qty;
+    const systemQty = stockItem.noQty ? actualNum : stockItem.qty; // birinchi sanoq — farq emas
     const diff = Math.round((actualNum - systemQty) * 1000) / 1000;
     auditEntries.push({ stockId: stockItem.id, name: stockItem.name, unit: stockItem.unit, systemQty, actualQty: actualNum, diff });
 
@@ -8764,6 +8780,7 @@ authed('/api/audit-submit', (payload, res, { userId }) => {
       });
     }
     stockItem.qty = actualNum;
+    markQtyEntered(stockItem);
     checkLowStockAlert(ctx.owner, stockItem, userId, branchId);
   }
 
@@ -9151,7 +9168,7 @@ authed('/api/dashboard-alerts', (payload, res, { userId }) => {
   let lowStockCount = 0;
   for (const pool of stockPools) {
     for (const item of (pool.stock || [])) {
-      if (item.minQty === null || item.minQty === undefined) continue;
+      if (item.noQty || item.minQty === null || item.minQty === undefined) continue;
       if (item.qty <= item.minQty) lowStockCount += 1;
     }
   }
@@ -9455,6 +9472,7 @@ function computeStockForecast(owner, branchId) {
   }
   const forecast = [];
   for (const item of (pool.stock || [])) {
+    if (item.noQty) continue;
     const used7d = usageById.get(item.id) || 0;
     if (used7d <= 0) continue;
     const avgDaily = Math.round((used7d / 7) * 1000) / 1000;
@@ -12373,6 +12391,25 @@ function addOneTimeDrinks() {
   }
 }
 
+// Miqdor ixtiyoriy bo'lgan, lekin noQty belgisi hali yo'q versiyada (2026-12-21)
+// miqdorsiz yaratilgan mahsulotlarni belgilash: qoldiq 0 va bironta harakati yo'q.
+function markLegacyNoQtyItems() {
+  const owners = loadOwners();
+  let n = 0;
+  for (const owner of owners) {
+    for (const pool of [owner, ...(owner.branches || [])]) {
+      const moved = new Set((pool.stockMovements || []).map(m => m.stockId));
+      for (const item of (pool.stock || [])) {
+        if (item.noQty !== undefined || item.qty !== 0 || moved.has(item.id)) continue;
+        if (String(item.addedAt || '') < '2026-12-20T19:00') continue;
+        item.noQty = true;
+        n++;
+      }
+    }
+  }
+  if (n) { saveOwners(owners); console.log(`[sklad] ${n} ta mahsulot "miqdori kiritilmagan" deb belgilandi`); }
+}
+
 server.listen(PORT, async () => {
   console.log(`Server ${PORT}-portda ishga tushdi`);
 
@@ -12402,6 +12439,7 @@ server.listen(PORT, async () => {
   }
 
   rotateWeakOwnerPasswords().catch(e => console.error('Standart parollarni almashtirishda xatolik:', e.message));
+  try { markLegacyNoQtyItems(); } catch (e) { console.error('[sklad] belgilash xatosi:', e.message); }
   try { addOneTimeDrinks(); } catch (e) { console.error('[ichimliklar] xatolik:', e.message); }
 
   try {

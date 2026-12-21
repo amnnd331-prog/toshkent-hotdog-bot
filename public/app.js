@@ -6809,22 +6809,22 @@ const tg = window.Telegram && window.Telegram.WebApp;
     if (!stock || !stock.length) return `<div class="bosh">Sklad hali bo'sh.</div>`;
 
     const sorted = stock.slice().sort((a, b) => {
-      const lowA = a.minQty != null && a.qty <= a.minQty;
-      const lowB = b.minQty != null && b.qty <= b.minQty;
+      const lowA = !a.noQty && a.minQty != null && a.qty <= a.minQty;
+      const lowB = !b.noQty && b.minQty != null && b.qty <= b.minQty;
       if (lowA !== lowB) return lowA ? -1 : 1;
       return 0;
     });
     return sorted.map(s => {
-      const low = s.minQty !== null && s.minQty !== undefined && s.qty <= s.minQty;
+      const low = !s.noQty && s.minQty !== null && s.minQty !== undefined && s.qty <= s.minQty;
 
-      const levelPct = s.minQty != null && s.minQty > 0
+      const levelPct = !s.noQty && s.minQty != null && s.minQty > 0
         ? Math.max(4, Math.min(100, Math.round(s.qty / (s.minQty * 2) * 100)))
         : null;
       return `
         <div class="menu-item ${low ? 'low-stock' : ''}">
           <div style="flex:1;">
             <div class="m-name">${escapeHtml(s.name)}${low ? ' <span class="badge warning">Kam qoldi</span>' : ''}</div>
-            <div class="m-price">${s.qty} ${escapeHtml(s.unit)}${s.minQty != null ? ' · chegara: ' + s.minQty + ' ' + escapeHtml(s.unit) : ''}</div>
+            <div class="m-price">${s.noQty ? 'Miqdor kiritilmagan' : `${s.qty} ${escapeHtml(s.unit)}`}${s.minQty != null ? ' · chegara: ' + s.minQty + ' ' + escapeHtml(s.unit) : ''}</div>
             ${levelPct !== null ? `<div class="stock-level-track"><div class="stock-level-fill ${low ? 'low' : ''}" style="width:${levelPct}%;"></div></div>` : ''}
           </div>
           <div style="display:flex; flex-direction:column; align-items:flex-end; gap:6px;">
@@ -6872,7 +6872,7 @@ const tg = window.Telegram && window.Telegram.WebApp;
           <h2>Mahsulot kiritish (kirim)</h2>
           <input type="text" id="stockNameInput" placeholder="Mahsulot nomi">
           <input type="text" id="stockQtyInput" placeholder="Miqdor (ixtiyoriy)" inputmode="decimal">
-          <div class="staff-hint" style="margin-bottom:8px;">Bo'sh qoldirilsa, yangi mahsulot qoldig'i 0 bo'ladi. Retseptida shu mahsulot bor taom miqdor kiritilguncha "Tugagan" bo'lib turadi.</div>
+          <div class="staff-hint" style="margin-bottom:8px;">Bo'sh qoldirilsa, taomlar sotuvi to'xtamaydi. Miqdor bir marta kiritilgach hisob yuradi va 0 bo'lganda sotuv to'xtaydi.</div>
           <select id="stockUnitInput">
             ${Object.entries(STOCK_UNIT_LABELS).map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}
           </select>
@@ -6944,8 +6944,8 @@ const tg = window.Telegram && window.Telegram.WebApp;
       setMsg(msgEl, 'Qo\'shilmoqda...');
       const res = await apiPost('/api/stock-add', { name, qty, unit, price, minQty, branchId: currentStockBranchId });
       if (res.ok) {
-        setMsg(msgEl, res.noQty
-          ? 'Saqlandi. Miqdor kiritilmadi — qoldiq va xarajat o\'zgarmadi.'
+        setMsg(msgEl, !(Number(qty) > 0)
+          ? 'Saqlandi. Qoldiq va xarajat o\'zgarmadi.'
           : 'Qo\'shildi. Xarajat Moliyaga avtomatik yozildi.', 'ok');
         document.getElementById('stockNameInput').value = '';
         document.getElementById('stockQtyInput').value = '';
@@ -7136,8 +7136,8 @@ const tg = window.Telegram && window.Telegram.WebApp;
     overlay.className = 'overlay';
     const rowsHtml = stock.length ? stock.map(s => `
       <div style="display:flex; align-items:center; gap:8px; margin-bottom:8px;">
-        <div style="flex:1; font-size:14px;">${escapeHtml(s.name)} <span style="opacity:.6;">(tizimda: ${s.qty} ${escapeHtml(s.unit)})</span></div>
-        <input type="text" inputmode="decimal" data-audit-qty="${escapeHtml(s.id)}" placeholder="${s.qty}" style="width:80px; margin:0;">
+        <div style="flex:1; font-size:14px;">${escapeHtml(s.name)} <span style="opacity:.6;">(${s.noQty ? 'miqdor kiritilmagan' : `tizimda: ${s.qty} ${escapeHtml(s.unit)}`})</span></div>
+        <input type="text" inputmode="decimal" data-audit-qty="${escapeHtml(s.id)}" placeholder="${s.noQty ? '—' : s.qty}" style="width:80px; margin:0;">
       </div>
     `).join('') : `<div class="bosh">Sklad bo'sh.</div>`;
 
