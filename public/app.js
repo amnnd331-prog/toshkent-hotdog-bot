@@ -4876,7 +4876,7 @@ const tg = window.Telegram && window.Telegram.WebApp;
         ${isEditing ? '' : cashierTabRowHtml()}
         ${isEditing ? '' : shiftWidgetHtml()}
         <div id="cashierBranchBar"></div>
-        <div class="bosh">Taomni bosib savatga qo'shing.</div>
+        <div class="bosh" id="cashierMenuHint">Taomni bosib savatga qo'shing.</div>
         <div id="cashierMenu" style="margin-top:14px;"><div class="bosh">Yuklanmoqda...</div></div>
         <div class="cart-bar">
           <div id="cashierCartItemsWrap">${cashierCartItemsHtml()}</div>
@@ -5376,6 +5376,131 @@ const tg = window.Telegram && window.Telegram.WebApp;
     if (!printerSettings) loadPrinterSettings().catch(() => {});
   }
 
+  // ---- Kassani ochish auditi: server talab qilsa, menyu o'rnida shu oyna chiqadi ----
+  function setCashierCartVisible(visible) {
+    [document.querySelector('.cart-bar'), document.getElementById('cashierMenuHint')]
+      .forEach(x => { if (x) x.style.display = visible ? '' : 'none'; });
+  }
+
+  async function renderOpenAuditGate(restaurantName) {
+    const el = document.getElementById('cashierMenu');
+    if (!el) return;
+    setCashierCartVisible(false);
+    const branchId = cashierState.branchId;
+    const done = () => { loadShiftWidget(); loadCashierMenu(restaurantName); };
+    const call = (url, data) => apiPost(url, Object.assign({ branchId }, data));
+    // Boshqa kassir topshirib bo'lgan bo'lsa — to'g'ridan menyuga
+    const failed = (res, msgEl) => {
+      if (res.alreadyDone) { done(); return; }
+      setMsg(msgEl, res.reason || 'Xatolik yuz berdi.', 'err');
+    };
+
+    const res = await call('/api/open-audit-status');
+    if (res.networkError) { renderNetworkErrorInline(el, res.reason, () => renderOpenAuditGate(restaurantName)); return; }
+    if (!res.ok) {
+      if (res.alreadyDone) done();
+      else el.innerHTML = `<div class="xabar err">${escapeHtml(res.reason || 'Xatolik yuz berdi.')}</div>`;
+      return;
+    }
+    const items = res.items;
+
+    function intro() {
+      const started = items.some(it => it.counted);
+      el.innerHTML = `
+        <div class="kartochka">
+          <h2>🔒 Kassa yopiq</h2>
+          <div class="bosh">Zakaz qabul qilishdan oldin ${items.length} ta mahsulotni sanang. Mijozlar ham hozir zakaz bera olmaydi.</div>
+          <button class="btn" id="oaStartBtn" style="margin-top:14px;">${started ? 'Auditni davom ettirish' : 'Auditni boshlash'}</button>
+          ${res.canSkip ? `<button class="btn ikkinchi" id="oaSkipBtn" style="margin-top:8px;">Bugun auditsiz ochish (faqat ega)</button>` : ''}
+          <div class="xabar" id="oaMsg"></div>
+        </div>`;
+      document.getElementById('oaStartBtn').onclick = next;
+      const skip = document.getElementById('oaSkipBtn');
+      if (skip) skip.onclick = async () => {
+        if (!confirm('Kassa bugun auditsiz ochilsinmi?')) return;
+        skip.disabled = true;
+        const r = await call('/api/open-audit-skip');
+        if (r.ok) { done(); return; }
+        skip.disabled = false;
+        failed(r, document.getElementById('oaMsg'));
+      };
+    }
+
+    function next() {
+      const idx = items.findIndex(it => !it.counted);
+      if (idx === -1) summary();
+      else ask(idx, false);
+    }
+
+    function ask(idx, recount) {
+      const it = items[idx];
+      const countedN = items.filter(x => x.counted).length;
+      el.innerHTML = `
+        <div class="kartochka">
+          <div class="bosh">${countedN + 1} / ${items.length}</div>
+          <div class="stock-level-track"><div class="stock-level-fill" style="width:${Math.round(countedN / items.length * 100)}%;"></div></div>
+          <h2 style="margin-top:14px;">${escapeHtml(it.name)}</h2>
+          <label class="field-label" for="oaQtyInput">Hozir qancha bor? (${escapeHtml(it.unit)})</label>
+          ${recount ? `<div class="xabar err" style="margin-bottom:8px;">Tizimdagi hisobga to'g'ri kelmadi. Yana bir marta sanab, sonni qayta yozing.</div>` : ''}
+          <input type="text" id="oaQtyInput" inputmode="decimal" autocomplete="off" style="font-size:24px; text-align:center;">
+          <div class="xabar" id="oaMsg"></div>
+          <button class="btn" id="oaNextBtn">Keyingisi</button>
+        </div>`;
+      const input = document.getElementById('oaQtyInput');
+      const btn = document.getElementById('oaNextBtn');
+      const msgEl = document.getElementById('oaMsg');
+      input.oninput = () => setMsg(msgEl, '');
+      input.onkeydown = e => { if (e.key === 'Enter') btn.click(); };
+      input.focus();
+      btn.onclick = async () => {
+        const val = input.value.trim().replace(',', '.');
+        if (val === '' || !Number.isFinite(Number(val)) || Number(val) < 0) {
+          setMsg(msgEl, 'Sonni yozing. Tugagan bo\'lsa 0 yozing.', 'err');
+          return;
+        }
+        btn.disabled = true;
+        const r = await call('/api/open-audit-count', { stockId: it.id, qty: val });
+        if (!r.ok) { btn.disabled = false; failed(r, msgEl); return; }
+        if (r.recount) { ask(idx, true); return; }
+        it.counted = true;
+        next();
+      };
+    }
+
+    async function summary() {
+      const r = await call('/api/open-audit-preview');
+      if (!r.ok) {
+        if (r.incomplete || r.networkError) { renderOpenAuditGate(restaurantName); return; }
+        el.innerHTML = `<div class="xabar err" id="oaMsg"></div>`;
+        failed(r, document.getElementById('oaMsg'));
+        return;
+      }
+      el.innerHTML = `
+        <div class="kartochka">
+          <h2>Audit natijasi</h2>
+          ${r.rows.map(x => `<div class="profile-row" style="display:flex; justify-content:space-between; gap:8px;"><span>${escapeHtml(x.name)}</span><span><b>${x.actualQty}</b> ${escapeHtml(x.unit)}${x.diff ? ` (${x.diff > 0 ? '+' : ''}${x.diff})` : ''}</span></div>`).join('')}
+          ${r.needReason ? `<label class="field-label" for="oaReasonInput" style="margin-top:12px;">Farq sababi</label><textarea id="oaReasonInput" placeholder="Masalan: kecha 5 ta non kuyib ketdi"></textarea>` : ''}
+          <div class="xabar" id="oaMsg"></div>
+          <button class="btn" id="oaOpenBtn">Kassani ochish</button>
+        </div>`;
+      const btn = document.getElementById('oaOpenBtn');
+      const msgEl = document.getElementById('oaMsg');
+      btn.onclick = async () => {
+        const reasonEl = document.getElementById('oaReasonInput');
+        const reason = reasonEl ? reasonEl.value.trim() : '';
+        if (r.needReason && reason.length < 3) { setMsg(msgEl, 'Farq sababini yozing.', 'err'); return; }
+        btn.disabled = true;
+        setMsg(msgEl, 'Yuborilmoqda...');
+        const s = await call('/api/open-audit-submit', { reason });
+        if (s.ok) { done(); return; }
+        btn.disabled = false;
+        failed(s, msgEl);
+      };
+    }
+
+    intro();
+  }
+
   async function loadCashierMenu(restaurantName) {
     const el = document.getElementById('cashierMenu');
     const res = await apiPost('/api/menu-list', { branchId: cashierState.branchId });
@@ -5389,10 +5514,16 @@ const tg = window.Telegram && window.Telegram.WebApp;
       cashierState.centralBranchName = res.centralBranchName || null;
       if (res.role !== 'egasi') cashierState.branchId = res.branchId || null; // xodimda server hal qiladi
     }
-    el.innerHTML = cashierMenuHtml();
-    attachQtyHandlers(restaurantName);
-    attachSectionedMenuTabHandlers('cashierCatRow');
-    attachSectionedMenuScrollSpy('cashierCatRow', 'cashierMenuList');
+    const auditGate = res.ok && res.openAuditRequired && !cashierState.editingOrderId;
+    setCashierCartVisible(!auditGate);
+    if (auditGate) {
+      renderOpenAuditGate(restaurantName);
+    } else {
+      el.innerHTML = cashierMenuHtml();
+      attachQtyHandlers(restaurantName);
+      attachSectionedMenuTabHandlers('cashierCatRow');
+      attachSectionedMenuScrollSpy('cashierCatRow', 'cashierMenuList');
+    }
     const branchBarEl = document.getElementById('cashierBranchBar');
     if (branchBarEl) {
       branchBarEl.innerHTML = cashierBranchBarHtml();
@@ -5594,6 +5725,10 @@ const tg = window.Telegram && window.Telegram.WebApp;
     } else {
       if (sendBtn) sendBtn.disabled = false;
       setMsg(msgEl, res.reason || 'Xatolik yuz berdi.', 'err');
+      if (res.auditRequired) { // yangi ish kuni boshlangan, ekran esa kechadan ochiq qolgan
+        if (overlay) overlay.remove();
+        loadCashierMenu(restaurantName);
+      }
     }
   }
 
@@ -6830,6 +6965,7 @@ const tg = window.Telegram && window.Telegram.WebApp;
           <div style="display:flex; flex-direction:column; align-items:flex-end; gap:6px;">
             <button data-writeoff-stock-id="${escapeHtml(s.id)}" class="row-action-btn brand">🗑 Spisaniya</button>
             ${canTransfer ? `<button data-transfer-stock-id="${escapeHtml(s.id)}" class="row-action-btn brand">Filialga o'tkazish</button>` : ''}
+            ${canRemove ? `<button data-key-stock-id="${escapeHtml(s.id)}" data-key-now="${s.keyAudit ? '1' : ''}" class="row-action-btn brand">${s.keyAudit ? '★ Muhim' : '☆ Muhim qilish'}</button>` : ''}
             ${canRemove ? `<button data-remove-stock-id="${escapeHtml(s.id)}" class="row-action-btn danger">O'chirish</button>` : ''}
           </div>
         </div>
@@ -6884,6 +7020,7 @@ const tg = window.Telegram && window.Telegram.WebApp;
         </div>
         <div class="kartochka">
           <h2>${icon('box', 'icon-xs')} Sklad qoldig'i</h2>
+          <div id="openAuditSetting"></div>
           <div id="stockList"><div class="bosh">Yuklanmoqda...</div></div>
           <button class="btn ikkinchi" id="openAuditBtn" style="margin-top:10px;">${icon('clipboard', 'icon-xs')} Kunlik audit qilish</button>
         </div>
@@ -6977,6 +7114,26 @@ const tg = window.Telegram && window.Telegram.WebApp;
     loadMovementsAndRender();
   }
 
+  // Ega sozlamasi: kassani ochishdan oldin "Muhim" mahsulotlarni majburiy sanash
+  function renderOpenAuditSetting(enabled) {
+    const box = document.getElementById('openAuditSetting');
+    if (!box) return;
+    box.innerHTML = `
+      <label class="check-label"><input type="checkbox" id="openAuditToggle" ${enabled ? 'checked' : ''}> Kassani ochishdan oldin audit majburiy</label>
+      <div class="staff-hint">Har kuni kassir "★ Muhim" mahsulotlarni sanamaguncha zakaz qabul qilinmaydi, mijozlarniki ham. Yoqilganda keyingi ish kunidan boshlanadi.</div>
+      <div class="xabar" id="openAuditToggleMsg"></div>`;
+    const cb = document.getElementById('openAuditToggle');
+    cb.onchange = async () => {
+      cb.disabled = true;
+      const want = cb.checked;
+      const r = await apiPost('/api/open-audit-toggle', { enabled: want });
+      cb.disabled = false;
+      const msgEl = document.getElementById('openAuditToggleMsg');
+      if (!r.ok) { cb.checked = !want; setMsg(msgEl, r.reason || 'Xatolik yuz berdi.', 'err'); return; }
+      setMsg(msgEl, want ? 'Yoqildi. Keyingi ish kunidan boshlanadi.' : 'O\'chirildi.', 'ok');
+    };
+  }
+
   async function loadStockAndRender() {
     const el = document.getElementById('stockList');
     if (!el) return;
@@ -6985,6 +7142,15 @@ const tg = window.Telegram && window.Telegram.WebApp;
     stockState.stock = res.ok ? res.stock : [];
     const canTransfer = currentStockRole === 'egasi' && !currentStockBranchId && branchState.branches.length > 0;
     el.innerHTML = stockListHtml(stockState.stock, currentStockRole === 'egasi', canTransfer);
+    if (res.ok && currentStockRole === 'egasi') renderOpenAuditSetting(!!res.openAuditEnabled);
+    el.querySelectorAll('[data-key-stock-id]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        const r = await apiPost('/api/stock-key-toggle', { id: btn.getAttribute('data-key-stock-id'), key: !btn.getAttribute('data-key-now'), branchId: currentStockBranchId });
+        if (!r.ok) alert(r.reason || 'Xatolik yuz berdi.');
+        loadStockAndRender();
+      });
+    });
     el.querySelectorAll('[data-remove-stock-id]').forEach(btn => {
       btn.addEventListener('click', async () => {
         btn.disabled = true;
@@ -10612,6 +10778,10 @@ const tg = window.Telegram && window.Telegram.WebApp;
     }
 
     const menuRes = await apiPost('/api/customer-menu-list', { ownerId, branchId: customerState.branchId });
+    if (menuRes.ok && menuRes.preparing) {
+      renderKitchenPreparingScreen(ownerId);
+      return;
+    }
     customerState.menu = menuRes.ok ? menuRes.menu : [];
     customerState.categories = menuRes.ok ? (menuRes.categories || []) : [];
     customerState.promotions = menuRes.ok ? menuRes.promotions : [];
@@ -10766,6 +10936,27 @@ const tg = window.Telegram && window.Telegram.WebApp;
   }
 
   function pad2(n) { return n < 10 ? '0' + n : '' + n; }
+
+  // Oshxona ish vaqtida, lekin kassa hali ochilmagan (ochilish auditi ketmoqda)
+  function renderKitchenPreparingScreen(ownerId) {
+    clearAppHeader();
+    ekran(`
+      <div class="panel" id="kitchenPreparing" style="text-align:center; padding-top:60px;">
+        <div style="font-size:48px;">👨‍🍳</div>
+        <div class="salom" style="font-size:20px; margin-top:12px;">Ochilishga tayyorlanyapmiz</div>
+        <div class="bosh">Bir necha daqiqadan keyin zakaz qabul qilamiz. Bu sahifa o'zi yangilanadi.</div>
+        <button class="btn" id="preparingRefreshBtn" style="margin-top:18px;">Yangilash</button>
+      </div>`);
+    const screen = document.getElementById('kitchenPreparing');
+    let again = false;
+    const retry = () => {
+      if (again || !screen.isConnected) return;
+      again = true;
+      continueCustomerAppLoad(ownerId);
+    };
+    document.getElementById('preparingRefreshBtn').onclick = retry;
+    setTimeout(retry, 30000);
+  }
 
   function renderKitchenClosedScreen(ownerId, status) {
     clearAppHeader();
