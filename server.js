@@ -12954,6 +12954,31 @@ const CAN_DRINKS = [{
   is: (t, v, price) => /\b(balnich|banochn)/.test(t) || (GAZLI.test(t) && !/\b(butulka|butilka|shisha)\b/.test(t) &&
     (CAN_WORD.test(t) || (price === 10000 && (v === null || v < 0.45))))
 }];
+// Ega so'rovi (2026-12-22): kassani ochishdan oldingi majburiy audit hozircha kerak emas.
+// Bir marta o'chiriladi; ega xohlasa Sklad bo'limidagi belgi bilan qayta yoqadi.
+const OPEN_AUDIT_OFF_FLAG = path.join(DATA_DIR, 'open-audit-off-2026-12.done');
+function disableOpenAuditOnce() {
+  if (fs.existsSync(OPEN_AUDIT_OFF_FLAG)) return;
+  const owners = loadOwners();
+  const targets = owners.filter(o => o.openAuditEnabled && (String(o.id) === String(ADMIN_ID) ||
+    /toshkent\s*hot[\s-]*dog/i.test((o.profile && o.profile.name) || '')));
+  const messages = [];
+  for (const owner of targets) {
+    // Audit kutib turgan joylarda smenalar hozir ochiladi (ish vaqti bo'lsa)
+    const waiting = [null, ...(owner.branches || []).map(b => b.id)].filter(id => openAuditRequired(owner, id));
+    owner.openAuditEnabled = false;
+    [owner, ...(owner.branches || [])].forEach(p => { delete p.openAuditDraft; });
+    waiting.forEach(id => openShiftsAfterAudit(owner, id, owner.id));
+    console.log(`[audit] owner=${owner.id}: majburiy audit o'chirildi, kutayotgan joylar ${waiting.length}`);
+    messages.push([owner.id, "🧮 <b>Majburiy audit o'chirildi</b>\n\nEndi kassa va zakazlar auditsiz ochiladi. " +
+      "Audit kerak bo'lsa, Sklad bo'limidagi \"Kunlik audit qilish\" tugmasi bilan xohlagan payt qilishingiz mumkin.\n\n" +
+      "Qayta yoqish: Sklad → \"Kassani ochishdan oldin audit majburiy\" belgisini qo'ying."]);
+  }
+  if (targets.length) saveOwners(owners);
+  fs.writeFileSync(OPEN_AUDIT_OFF_FLAG, new Date().toISOString());
+  messages.forEach(([id, text]) => sendMessage(id, text));
+}
+
 function seedCanDrinkCost() {
   if (fs.existsSync(CAN_COST_FLAG)) return;
   const owners = loadOwners();
@@ -13163,6 +13188,7 @@ server.listen(PORT, async () => {
   try { seedOwnerRecipes(); } catch (e) { console.error('[retsept] xatolik:', e.message); }
   try { seedRecipePieces(); } catch (e) { console.error('[dona] xatolik:', e.message); }
   try { seedCanDrinkCost(); } catch (e) { console.error('[banka] xatolik:', e.message); }
+  try { disableOpenAuditOnce(); } catch (e) { console.error('[audit] xatolik:', e.message); }
   try { addOneTimeDrinks(); } catch (e) { console.error('[ichimliklar] xatolik:', e.message); }
 
   try {
